@@ -1,0 +1,26 @@
+[package]
+name = "pulse_app"
+version = "0.1.0"
+edition = "2024"
+description = "The PulseReader window: the design's screens showing real logs through the engine"
+publish = false
+
+[[bin]]
+name = "PulseReader"
+path = "src/main.rs"
+
+[dependencies]
+pulse_core = { git = "ssh://git@github.com/PulseReader/pulse_core.git", branch = "main" }
+pulse_engine = { git = "ssh://git@github.com/PulseReader/pulse_engine.git", branch = "main" }
+pulse_parsers = { git = "ssh://git@github.com/PulseReader/pulse_parser.git", branch = "main" }
+pulse_sources = { git = "ssh://git@github.com/PulseReader/pulse_sources.git", branch = "main" }
+pulse_ssh = { git = "ssh://git@github.com/PulseReader/pulse_ssh.git", branch = "main" }
+pulse_settings = { path = "../pulse_settings" }
+pulse_design = { path = "../../design" }
+async-channel = "2"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+regex = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["font-kit", "x11", "wayland"] }

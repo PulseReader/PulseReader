@@ -1,0 +1,412 @@
+use std::{collections::HashMap, rc::Rc, sync::Arc};
+
+use async_channel::{Receiver, Sender};
+use gpui::{Context, EventEmitter, SharedString, Task};
+use pulse_core::{
+    Change, FileSet, Location, Overview, Problem, Project, ProjectId, Question, Server, Servers,
+    SessionId, Source, SourceId, Status, UNMAPPED, Workspace,
+};
+use pulse_design::{LevelSet, count};
+use pulse_engine::{Command, Update};
+use pulse_ssh::{Keyring, Remembering, SshClient};
+
+use crate::{convert, link};
+
+pub fn servers() -> Arc<dyn Servers> {
+    Arc::new(Remembering::new(
+        SshClient::new(),
+        Arc::new(Keyring::default()),
+    ))
+}
+
+pub enum ModelEvent {
+    Opening,
+    Opened,
+    Arrived(Rc<Update>),
+}
+
+pub struct Listing {
+    pub location: Location,
+    pub folder: String,
+    pub sets: Vec<FileSet>,
+}
+
+pub struct Model {
+    commands: Sender<Command>,
+    pub workspace: Arc<Workspace>,
+    current: ProjectId,
+    pub view: Option<Vec<SourceId>>,
+    pub session: Option<SessionId>,
+    opened: ProjectId,
+    opening: u64,
+    requests: u64,
+    pub overview: Arc<Overview>,
+    pub status: HashMap<SourceId, Status>,
+    pub ready: bool,
+    pub servers: Vec<Server>,
+    pub browsing: Option<(Location, String)>,
+    pub listing: Option<Listing>,
+    pub problem: Option<Problem>,
+    pub undo: Option<SharedString>,
+    pub questions: Vec<(u64, Question)>,
+    created: bool,
+    restoring: Option<ProjectId>,
+    quiet: Option<(ProjectId, Location, Vec<String>)>,
+    _updates: Task<()>,
+}
+
+impl EventEmitter<ModelEvent> for Model {}
+
+impl Model {
+    pub fn new(
+        commands: Sender<Command>,
+        updates: Receiver<Update>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(first) = updates.recv().await {
+                let applied = this.update(cx, |this, cx| {
+                    this.apply(first, cx);
+                    while let Ok(more) = updates.try_recv() {
+                        this.apply(more, cx);
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        });
+        cx.set_global(LevelSet::default());
+        Self {
+            commands,
+            workspace: Arc::default(),
+            current: UNMAPPED,
+            view: None,
+            session: None,
+            opened: UNMAPPED,
+            opening: 0,
+            requests: 0,
+            overview: Arc::default(),
+            status: HashMap::new(),
+            ready: false,
+            servers: Vec::new(),
+            browsing: None,
+            listing: None,
+            problem: None,
+            undo: None,
+            questions: Vec::new(),
+            created: false,
+            restoring: None,
+            quiet: None,
+            _updates: task,
+        }
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.try_send(command);
+    }
+
+    pub fn request(&mut self) -> u64 {
+        self.requests += 1;
+        self.requests
+    }
+
+    fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
+        let mine = |session: &SessionId| self.session == Some(*session);
+        match update {
+            Update::Workspace(workspace) => {
+                self.workspace = workspace;
+                if std::mem::take(&mut self.created)
+                    && let Some(new) = self.workspace.projects.first()
+                {
+                    self.current = new.id;
+                }
+                if let Some(id) = self.restoring
+                    && self.workspace.project(id).is_some()
+                {
+                    self.current = id;
+                    self.restoring = None;
+                }
+                if self.restoring.is_none()
+                    && self.workspace.project(self.current).is_none()
+                    && let Some(first) = self.workspace.projects.first()
+                {
+                    self.current = first.id;
+                }
+                self.apply_levels(cx);
+                link::keep(
+                    &mut self.status,
+                    &self.workspace.sources,
+                    self.opened,
+                    self.view.as_deref(),
+                );
+            }
+            Update::Opened { request, session } => {
+                if request == self.opening {
+                    self.session = Some(session);
+                    self.stop_following(session);
+                    cx.emit(ModelEvent::Opened);
+                } else {
+                    self.send(Command::Close(session));
+                }
+            }
+            Update::Overview { session, overview } if mine(&session) => {
+                self.overview = overview.clone();
+                cx.emit(ModelEvent::Arrived(Rc::new(Update::Overview {
+                    session,
+                    overview,
+                })));
+            }
+            Update::Status {
+                session,
+                source,
+                status,
+            } if mine(&session) => {
+                self.status.insert(source, status);
+            }
+            Update::Ready(session) if mine(&session) => {
+                self.ready = true;
+            }
+            Update::Rows { session, .. }
+            | Update::Earlier { session, .. }
+            | Update::Hit { session, .. }
+                if !mine(&session) => {}
+            Update::Overview { .. } | Update::Status { .. } | Update::Ready(_) => {}
+            Update::Servers(servers) => self.servers = servers,
+            Update::Folder { location, sets } => {
+                if let Some((wanted, folder)) = &self.browsing
+                    && *wanted == location
+                {
+                    self.listing = Some(Listing {
+                        location,
+                        folder: folder.clone(),
+                        sets,
+                    });
+                    self.browsing = None;
+                }
+            }
+            Update::Question { id, question } => self.questions.push((id, question)),
+            Update::Withdrawn(id) => self.questions.retain(|(held, _)| *held != id),
+            Update::Problem { session, problem } => {
+                if session.is_none_or(|session| mine(&session)) {
+                    self.browsing = None;
+                    self.problem = Some(problem);
+                }
+            }
+            update => cx.emit(ModelEvent::Arrived(Rc::new(update))),
+        }
+        cx.notify();
+    }
+
+    pub fn quiet(&mut self, project: ProjectId, location: Location, names: Vec<String>) {
+        self.quiet = Some((project, location, names));
+    }
+
+    fn stop_following(&mut self, session: SessionId) {
+        let Some((project, location, names)) = self.quiet.take() else {
+            return;
+        };
+        for source in self.workspace.sources_of(project) {
+            if source.location == location && names.contains(&source.name) {
+                self.send(Command::Follow {
+                    session,
+                    source: source.id,
+                    on: false,
+                });
+            }
+        }
+    }
+
+    fn apply_levels(&self, cx: &mut Context<Self>) {
+        let levels = self
+            .project()
+            .map_or_else(LevelSet::default, |p| convert::levels(&p.levels));
+        if cx.try_global::<LevelSet>() != Some(&levels) {
+            cx.set_global(levels);
+        }
+    }
+
+    pub fn project(&self) -> Option<&Project> {
+        self.workspace
+            .project(self.current)
+            .or_else(|| self.workspace.projects.first())
+    }
+
+    pub fn current(&self) -> ProjectId {
+        self.project().map_or(UNMAPPED, |p| p.id)
+    }
+
+    pub fn current_name(&self) -> SharedString {
+        self.project()
+            .map_or_else(|| "No project".into(), |p| p.name.clone().into())
+    }
+
+    pub fn name_of(&self, project: ProjectId) -> SharedString {
+        self.workspace
+            .project(project)
+            .map(|p| p.name.clone().into())
+            .unwrap_or_default()
+    }
+
+    pub fn names(&self, except: Option<ProjectId>) -> Vec<SharedString> {
+        self.workspace
+            .projects
+            .iter()
+            .filter(|p| Some(p.id) != except)
+            .map(|p| p.name.clone().into())
+            .collect()
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.workspace.sources.is_empty()
+            && self.workspace.projects.iter().all(|p| p.id == UNMAPPED)
+    }
+
+    pub fn shown(&self) -> (Vec<&Source>, bool) {
+        let whole: Vec<_> = self.workspace.sources_of(self.current()).collect();
+        let Some(ids) = &self.view else {
+            return (whole, false);
+        };
+        let shown: Vec<_> = self
+            .workspace
+            .sources
+            .iter()
+            .filter(|s| ids.contains(&s.id))
+            .collect();
+        let partial = whole.iter().any(|s| !ids.contains(&s.id));
+        (shown, partial)
+    }
+
+    pub fn connect_server(&self, location: &Location, on: bool) -> bool {
+        let Some(session) = self.session else {
+            return false;
+        };
+        let known = link::known(&self.workspace.sources, &self.status, location);
+        for (source, status) in &known {
+            let source = *source;
+            if !on {
+                self.send(Command::Disconnect { session, source });
+            } else if link::is_down(status) {
+                self.send(Command::TryNow { session, source });
+            }
+        }
+        !known.is_empty()
+    }
+
+    pub fn use_project(&mut self, id: ProjectId, cx: &mut Context<Self>) {
+        self.current = id;
+        self.apply_levels(cx);
+        cx.notify();
+    }
+
+    pub fn open(
+        &mut self,
+        project: ProjectId,
+        sources: Option<Vec<SourceId>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close(cx);
+        self.view = sources.clone();
+        self.use_project(project, cx);
+        self.opening += 1;
+        self.opened = project;
+        self.send(Command::Open {
+            request: self.opening,
+            project,
+            sources,
+            stream: true,
+        });
+        cx.emit(ModelEvent::Opening);
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.take() {
+            self.send(Command::Close(session));
+        }
+        self.opening += 1;
+        self.overview = Arc::default();
+        self.status.clear();
+        self.ready = false;
+        cx.notify();
+    }
+
+    pub fn create_project(&mut self, name: SharedString, cx: &mut Context<Self>) {
+        self.created = true;
+        self.change(Change::CreateProject(name.into()), cx);
+    }
+
+    pub fn change(&mut self, change: Change, cx: &mut Context<Self>) {
+        let undo = match &change {
+            Change::DeleteProject(id) => Some(format!("{} was deleted.", self.name_of(*id))),
+            Change::MoveSource(id, to) => self
+                .workspace
+                .source(*id)
+                .map(|s| format!("{} was moved to {}.", s.name, self.name_of(*to))),
+            Change::RemoveSource(id) => self.workspace.source(*id).map(|s| {
+                format!(
+                    "{} was removed from {}. Its files are untouched.",
+                    s.name,
+                    self.name_of(s.project)
+                )
+            }),
+            Change::RemoveLocation(project, location) => {
+                let logs = self
+                    .workspace
+                    .sources_of(*project)
+                    .filter(|log| log.location == *location)
+                    .count();
+                let name = match location {
+                    Location::ThisComputer => "This computer",
+                    Location::Server(name) => name,
+                };
+                Some(format!(
+                    "{name} and its {} were removed from {}. The files are untouched.",
+                    count(logs, "log"),
+                    self.name_of(*project)
+                ))
+            }
+            Change::RenameProject(..) | Change::SetHistory(_) | Change::ForgetServer(_) => {
+                self.send(Command::Change(change));
+                cx.notify();
+                return;
+            }
+            _ => None,
+        };
+        self.undo = undo.map(SharedString::from);
+        self.send(Command::Change(change));
+        cx.notify();
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.undo = None;
+        self.send(Command::Undo);
+        cx.notify();
+    }
+
+    pub fn restore_current(&mut self, id: ProjectId) {
+        self.current = id;
+        self.restoring = Some(id);
+    }
+
+    pub fn dismiss_problem(&mut self, cx: &mut Context<Self>) {
+        self.problem = None;
+        cx.notify();
+    }
+
+    pub fn browse(&mut self, location: Location, folder: String, cx: &mut Context<Self>) {
+        self.problem = None;
+        self.listing = None;
+        self.browsing = Some((location.clone(), folder.clone()));
+        self.send(Command::Browse { location, folder });
+        cx.notify();
+    }
+
+    pub fn answer(&mut self, id: u64, answer: pulse_core::Answer, cx: &mut Context<Self>) {
+        self.questions.retain(|(held, _)| *held != id);
+        self.send(Command::Answer {
+            question: id,
+            answer,
+        });
+        cx.notify();
+    }
+}
