@@ -11,7 +11,7 @@ use crate::{
     Go, Screen, link,
     model::Model,
     report,
-    ui::{ago, long_path, page, short_path, sources_and_logs, stack, strip, theme_button},
+    ui::{ago, long_path, page, refusal, short_path, sources_and_logs, stack, strip, theme_button},
 };
 
 struct Group<'a> {
@@ -365,6 +365,10 @@ impl Home {
             SourceEvent::Connect(on) => {
                 if !model.connect_server(location, on) {
                     self.open(project, Some(logs), cx);
+                    if on {
+                        self.model
+                            .update(cx, |model, _| model.connect_when_open(location.clone()));
+                    }
                 }
             }
         }
@@ -527,6 +531,7 @@ impl Render for Home {
                             .open(unfolded)
                             .logs(group.logs.len())
                             .remote(group.location != Location::ThisComputer)
+                            .held(model.held.contains(&group.location))
                             .selected(Check::of(ticked.count(), group.logs.len()))
                             .on_event(cx.listener(move |this, event: &SourceEvent, window, cx| {
                                 this.on_source(id, &location, *event, window, cx)
@@ -710,6 +715,7 @@ impl Render for Home {
                             }),
                     ),
             )
+            .children(refusal(&self.model, cx))
             .children(self.asking.clone())
             .children(self.reporting.clone())
     }

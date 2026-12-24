@@ -1,10 +1,15 @@
-use std::{collections::HashSet, path::PathBuf, rc::Rc};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui::{
-    Context, Entity, EventEmitter, ExternalPaths, FontWeight, PathPromptOptions, SharedString,
+    App, Context, Entity, EventEmitter, ExternalPaths, FontWeight, PathPromptOptions, SharedString,
     Subscription, Window, div, prelude::*, px,
 };
-use pulse_core::{Load, Location, ProjectId, Server, SignIn};
+use pulse_core::{Load, Location, ProjectId, Server, SignIn, base_name};
 use pulse_design::*;
 use pulse_engine::{Command, Update};
 
@@ -15,6 +20,7 @@ use crate::{
 };
 
 const LINES: usize = 10_000;
+
 const UNREADABLE: &str = "You can’t read this";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,7 +52,8 @@ pub struct Connect {
     problem: SharedString,
     connecting: Option<String>,
     stalled: bool,
-    chosen: Vec<PathBuf>,
+    chosen: Vec<(PathBuf, u64)>,
+    span: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -111,6 +118,7 @@ impl Connect {
             connecting: None,
             stalled: false,
             chosen: Vec::new(),
+            span: None,
             _subscriptions: subscriptions,
         }
     }
@@ -187,21 +195,26 @@ impl Connect {
             return;
         }
         for path in paths {
-            if !self.chosen.contains(&path) {
-                self.chosen.push(path);
+            if self.chosen.iter().all(|(held, _)| *held != path) {
+                let size = log_size(&path);
+                self.chosen.push((path, size));
             }
         }
         cx.notify();
     }
 
     fn add_chosen(&mut self, cx: &mut Context<Self>) {
-        let paths = std::mem::take(&mut self.chosen);
+        let paths = std::mem::take(&mut self.chosen)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        let load = load_for(self.span.take());
         self.model.update(cx, |model, cx| {
             let project = model.current();
             model.send(Command::AddFiles {
                 project,
                 paths,
-                load: Load::LastLines(LINES),
+                load,
             });
             model.open(project, None, cx);
         });
@@ -406,7 +419,7 @@ impl Connect {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Chosen"),
                     )
-                    .children(self.chosen.iter().enumerate().map(|(ix, path)| {
+                    .children(self.chosen.iter().enumerate().map(|(ix, (path, size))| {
                         let name = short_path(path);
                         div()
                             .flex()
@@ -424,6 +437,13 @@ impl Connect {
                                     .child(name.clone()),
                             )
                             .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(13.))
+                                    .text_color(t.muted)
+                                    .child(size_text(*size)),
+                            )
+                            .child(
                                 Button::new(("chosen", ix), "Remove")
                                     .link()
                                     .muted()
@@ -434,6 +454,16 @@ impl Connect {
                                     })),
                             )
                     }))
+            }))
+            .children((!self.chosen.is_empty()).then(|| {
+                let sizes: Vec<u64> = self.chosen.iter().map(|(_, size)| *size).collect();
+                let this = cx.entity();
+                how_far(self.span.unwrap_or(0), reads(&sizes), move |ix, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.span = Some(ix);
+                        cx.notify();
+                    })
+                })
             }))
             .children(add.map(|label| {
                 div().flex().child(
@@ -646,6 +676,78 @@ impl Render for Connect {
     }
 }
 
+fn log_size(path: &Path) -> u64 {
+    let base = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(base_name);
+    let (Some(folder), Some(base)) = (path.parent(), base) else {
+        return 0;
+    };
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| base_name(name) == base)
+        })
+        .filter_map(|entry| fs::metadata(entry.path()).ok())
+        .filter(|held| held.is_file())
+        .map(|held| held.len())
+        .sum()
+}
+
+fn load_for(picked: Option<usize>) -> Load {
+    match picked {
+        None | Some(0) => Load::LastLines(LINES),
+        Some(1) => Load::Last(DAY),
+        Some(_) => Load::Everything,
+    }
+}
+
+fn reads(sizes: &[u64]) -> String {
+    if sizes.is_empty() {
+        "Reads every selected file".to_string()
+    } else {
+        format!("Reads all {}", size_text(sizes.iter().sum()))
+    }
+}
+
+fn how_far(
+    span: usize,
+    everything: String,
+    on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    let spans = [
+        (
+            "Last 10,000 lines",
+            "Starts quickly. Older lines load as you scroll up".to_string(),
+        ),
+        (
+            "Last 24 hours",
+            "Reads only the files that cover this time".to_string(),
+        ),
+        ("Everything selected", everything),
+    ];
+    let on_pick = Rc::new(on_pick);
+    stack(14.)
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("How far back to load"),
+        )
+        .children(spans.into_iter().enumerate().map(|(ix, (name, about))| {
+            let on_pick = on_pick.clone();
+            Radio::new(("span", ix), name, span == ix)
+                .note(about)
+                .on_select(move |_: &(), window, cx| on_pick(ix, window, cx))
+        }))
+}
+
 pub struct Files {
     model: Entity<Model>,
     path: Entity<TextInput>,
@@ -653,7 +755,7 @@ pub struct Files {
     shown_for: Option<(Location, String)>,
     ticked: HashSet<String>,
     open: HashSet<String>,
-    span: usize,
+    span: Option<usize>,
     follow: bool,
     _subscriptions: [Subscription; 3],
 }
@@ -705,7 +807,7 @@ impl Files {
             shown_for: None,
             ticked: HashSet::new(),
             open: HashSet::new(),
-            span: 0,
+            span: None,
             follow: true,
             _subscriptions: subscriptions,
         }
@@ -735,11 +837,7 @@ impl Files {
     }
 
     fn add(&mut self, cx: &mut Context<Self>) {
-        let load = match self.span {
-            0 => Load::LastLines(LINES),
-            1 => Load::Last(DAY),
-            _ => Load::Everything,
-        };
+        let load = load_for(self.span);
         let follow = self.follow;
         let ticked = self.ticked.clone();
         self.model.update(cx, |model, cx| {
@@ -868,24 +966,8 @@ impl Render for Files {
                 format!("{total} in all"),
             ),
         };
-        let spans = [
-            (
-                "Last 10,000 lines",
-                "Starts quickly. Older lines load as you scroll up".to_string(),
-            ),
-            (
-                "Last 24 hours",
-                "Reads only the files that cover this time".to_string(),
-            ),
-            (
-                "Everything selected",
-                if picked.is_empty() {
-                    "Reads every selected file".to_string()
-                } else {
-                    format!("Reads all {total}")
-                },
-            ),
-        ];
+        let span = self.span.unwrap_or(0);
+        let everything = reads(&picked);
         let warning = listed
             .and(failed.clone())
             .map(|warning| div().text_color(t.error).child(warning));
@@ -1010,26 +1092,15 @@ impl Render for Files {
                                     )
                                     .child(div().text_color(t.muted).child(about)),
                             )
-                            .child(
-                                stack(14.)
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("How far back to load"),
-                                    )
-                                    .children(spans.into_iter().enumerate().map(
-                                        |(ix, (name, about))| {
-                                            Radio::new(("span", ix), name, self.span == ix)
-                                                .note(about)
-                                                .on_select(cx.listener(
-                                                    move |this, _: &(), _, cx| {
-                                                        this.span = ix;
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                        },
-                                    )),
-                            )
+                            .child({
+                                let this = cx.entity();
+                                how_far(span, everything, move |ix, _, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.span = Some(ix);
+                                        cx.notify();
+                                    })
+                                })
+                            })
                             .child(
                                 Checkbox::new("follow", self.follow)
                                     .label("Follow new lines")

@@ -4,11 +4,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use gpui::{App, IntoElement, SharedString, div, prelude::*, px};
+use gpui::{App, Entity, IntoElement, SharedString, div, prelude::*, px};
 use pulse_core::{Location, ProjectId, Source};
 use pulse_design::*;
 
-use crate::prefs;
+use crate::{model::Model, prefs};
 
 pub fn page(cx: &App) -> gpui::Div {
     div().size_full().flex().flex_col().bg(cx.theme().ground)
@@ -44,6 +44,18 @@ pub fn strip(text: impl Into<SharedString>, cx: &App, action: impl IntoElement) 
         .rounded(px(6.))
         .child(div().flex_1().min_w_0().child(text.into()))
         .child(action)
+}
+
+pub fn refusal(model: &Entity<Model>, cx: &App) -> Option<Toast> {
+    let problem = model.read(cx).refused.clone()?;
+    let model = model.clone();
+    Some(
+        Toast::new(problem.what, problem.next).child(
+            Button::new("dismiss-refusal", "Dismiss")
+                .link()
+                .on_click(move |_, _, cx| model.update(cx, |model, cx| model.dismiss_refusal(cx))),
+        ),
+    )
 }
 
 pub fn sources_and_logs<'a>(logs: impl Iterator<Item = &'a Source>) -> String {

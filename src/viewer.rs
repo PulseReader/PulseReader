@@ -20,7 +20,7 @@ use crate::{
     Go, Screen, convert, link,
     model::{Model, ModelEvent},
     prefs,
-    ui::{now, page, short_path, sources_and_logs, stack, theme_button},
+    ui::{now, page, refusal, short_path, sources_and_logs, stack, theme_button},
 };
 
 struct Trouble {
@@ -56,6 +56,7 @@ pub struct Viewer {
     hidden_files: HashSet<FileId>,
     hidden_levels: HashSet<String>,
     counts: Vec<(Level, usize)>,
+    other: usize,
     shown: usize,
     start: usize,
     length: usize,
@@ -233,6 +234,7 @@ impl Viewer {
             hidden_files: HashSet::new(),
             hidden_levels: HashSet::new(),
             counts: Vec::new(),
+            other: 0,
             shown: 0,
             start: 0,
             length: 0,
@@ -314,6 +316,7 @@ impl Viewer {
         self.hidden_files.clear();
         self.hidden_levels.clear();
         self.counts.clear();
+        self.other = 0;
         self.shown = 0;
         self.start = 0;
         self.length = 0;
@@ -481,6 +484,7 @@ impl Viewer {
             .iter()
             .map(|(level, count)| (convert::level(level), *count))
             .collect();
+        self.other = counts.other;
         let matched = match counts.matches {
             pulse_core::MatchCount::None => MatchCount::None,
             pulse_core::MatchCount::Found(n) => MatchCount::Found(n),
@@ -862,18 +866,22 @@ impl Viewer {
             .map(|trouble| {
                 let key = trouble.logs[0].0 as usize;
                 let (again, stop) = (trouble.logs.clone(), trouble.logs);
+                let held = trouble.server.as_ref().is_some_and(|server| {
+                    let location = Location::Server(server.clone());
+                    self.model.read(cx).held.contains(&location)
+                });
                 Banner::new(trouble.title)
                     .detail(trouble.detail)
                     .child(
-                        Button::new(("retry", key), trouble.retry).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        Button::new(("retry", key), trouble.retry)
+                            .disabled(held)
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 for source in again.iter().copied() {
                                     this.model
                                         .read(cx)
                                         .send(Command::TryNow { session, source });
                                 }
-                            },
-                        )),
+                            })),
                     )
                     .when(!trouble.off, |banner| {
                         banner.child(
@@ -927,7 +935,9 @@ impl Viewer {
         if on {
             self.paused_at = None;
             let left = self.around.take();
-            let from = left.as_ref().map_or(self.selection.from, |held| held.back.from);
+            let from = left
+                .as_ref()
+                .map_or(self.selection.from, |held| held.back.from);
             if left.is_some() || self.selection.to.is_some() {
                 self.select_range(Selection { from, to: None }, cx);
                 self.refilter(cx);
@@ -1188,31 +1198,17 @@ impl Render for Viewer {
                                     .py(px(12.))
                                     .child(self.search.clone())
                                     .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(6.))
-                                            .text_size(px(13.))
-                                            .children(self.counts.iter().cloned().map(
-                                                |(level, count)| {
-                                                    let name = level.name.clone();
-                                                    let on = !self.hidden_levels.contains(&name);
-                                                    LevelToggle::new(level, count, on).on_change(
-                                                        cx.listener(
-                                                            move |this, on: &bool, _, cx| {
-                                                                if *on {
-                                                                    this.hidden_levels
-                                                                        .remove(&name);
-                                                                } else {
-                                                                    this.hidden_levels
-                                                                        .insert(name.clone());
-                                                                }
-                                                                this.filters_changed(cx);
-                                                            },
-                                                        ),
-                                                    )
-                                                },
-                                            )),
+                                        LevelFilter::new(
+                                            self.counts.clone(),
+                                            self.other,
+                                            self.hidden_levels.clone(),
+                                        )
+                                        .on_change(cx.listener(
+                                            |this, hidden: &HashSet<String>, _, cx| {
+                                                this.hidden_levels = hidden.clone();
+                                                this.filters_changed(cx);
+                                            },
+                                        )),
                                     ),
                             )
                             .child(self.timeline.clone())
@@ -1316,5 +1312,6 @@ impl Render for Viewer {
                             ),
                     ),
             )
+            .children(refusal(&self.model, cx))
     }
 }

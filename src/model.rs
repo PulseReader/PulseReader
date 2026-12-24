@@ -1,4 +1,9 @@
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_channel::{Receiver, Sender};
 use gpui::{Context, EventEmitter, SharedString, Task};
@@ -11,6 +16,9 @@ use pulse_engine::{Command, Update};
 use pulse_ssh::{Keyring, Remembering, SshClient};
 
 use crate::{convert, link};
+
+const HOLD: Duration = Duration::from_secs(3);
+const SHOWN: Duration = Duration::from_secs(8);
 
 pub fn servers() -> Arc<dyn Servers> {
     Arc::new(Remembering::new(
@@ -47,6 +55,10 @@ pub struct Model {
     pub browsing: Option<(Location, String)>,
     pub listing: Option<Listing>,
     pub problem: Option<Problem>,
+    pub refused: Option<Problem>,
+    pub held: HashSet<Location>,
+    refusals: u64,
+    wanted: Option<Location>,
     pub undo: Option<SharedString>,
     pub questions: Vec<(u64, Question)>,
     created: bool,
@@ -93,6 +105,10 @@ impl Model {
             browsing: None,
             listing: None,
             problem: None,
+            refused: None,
+            held: HashSet::new(),
+            refusals: 0,
+            wanted: None,
             undo: None,
             questions: Vec::new(),
             created: false,
@@ -145,6 +161,9 @@ impl Model {
                 if request == self.opening {
                     self.session = Some(session);
                     self.stop_following(session);
+                    if let Some(location) = self.wanted.take() {
+                        self.try_again(&location);
+                    }
                     cx.emit(ModelEvent::Opened);
                 } else {
                     self.send(Command::Close(session));
@@ -167,11 +186,23 @@ impl Model {
             Update::Ready(session) if mine(&session) => {
                 self.ready = true;
             }
+            Update::ConnectFailed {
+                session,
+                source,
+                problem,
+            } if mine(&session) => {
+                if let Some(log) = self.workspace.source(source) {
+                    self.refuse(log.location.clone(), problem, cx);
+                }
+            }
             Update::Rows { session, .. }
             | Update::Earlier { session, .. }
             | Update::Hit { session, .. }
                 if !mine(&session) => {}
-            Update::Overview { .. } | Update::Status { .. } | Update::Ready(_) => {}
+            Update::Overview { .. }
+            | Update::Status { .. }
+            | Update::Ready(_)
+            | Update::ConnectFailed { .. } => {}
             Update::Servers(servers) => self.servers = servers,
             Update::Folder { location, sets } => {
                 if let Some((wanted, folder)) = &self.browsing
@@ -196,6 +227,54 @@ impl Model {
             update => cx.emit(ModelEvent::Arrived(Rc::new(update))),
         }
         cx.notify();
+    }
+
+    fn refuse(&mut self, location: Location, problem: Problem, cx: &mut Context<Self>) {
+        if !self.held.insert(location.clone()) {
+            return;
+        }
+        self.refused = Some(problem);
+        self.refusals += 1;
+        let shown = self.refusals;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOLD).await;
+            let held = this.update(cx, |this, cx| {
+                this.held.remove(&location);
+                cx.notify();
+            });
+            if held.is_ok() {
+                cx.background_executor().timer(SHOWN - HOLD).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.refusals == shown {
+                        this.dismiss_refusal(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn dismiss_refusal(&mut self, cx: &mut Context<Self>) {
+        self.refused = None;
+        cx.notify();
+    }
+
+    pub fn connect_when_open(&mut self, location: Location) {
+        self.wanted = Some(location);
+    }
+
+    fn try_again(&self, location: &Location) {
+        let Some(session) = self.session else {
+            return;
+        };
+        for source in self.workspace.sources_of(self.opened) {
+            if source.location == *location {
+                self.send(Command::TryNow {
+                    session,
+                    source: source.id,
+                });
+            }
+        }
     }
 
     pub fn quiet(&mut self, project: ProjectId, location: Location, names: Vec<String>) {
@@ -324,6 +403,7 @@ impl Model {
             self.send(Command::Close(session));
         }
         self.opening += 1;
+        self.wanted = None;
         self.overview = Arc::default();
         self.status.clear();
         self.ready = false;
