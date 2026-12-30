@@ -30,17 +30,30 @@ This repository is the PulseReader window. It draws the screens with [`pulse_des
 
 ## Install
 
+### macOS
+
 PulseReader needs macOS 12 or later, on Apple silicon or Intel.
 
 | How | What to do |
 |---|---|
-| Installer | Download [PulseReader-macos.pkg](https://github.com/PulseReader/pulse_app/releases/latest/download/PulseReader-macos.pkg) and open it. It puts PulseReader in Applications. |
-| Disk image | Download [PulseReader-macos.dmg](https://github.com/PulseReader/pulse_app/releases/latest/download/PulseReader-macos.dmg), open it and drag PulseReader to Applications. |
+| Installer | Download [PulseReader-macos.pkg](https://github.com/PulseReader/PulseReader/releases/latest/download/PulseReader-macos.pkg) and open it. It puts PulseReader in Applications. |
+| Disk image | Download [PulseReader-macos.dmg](https://github.com/PulseReader/PulseReader/releases/latest/download/PulseReader-macos.dmg), open it and drag PulseReader to Applications. |
 | Homebrew | `brew install --cask pulsereader/tap/pulsereader` |
 
 The builds aren't notarized by Apple yet, so macOS stops the installer or the app the first time you open it. Go to System Settings > Privacy & Security and choose Open Anyway. After an update, macOS may ask again before PulseReader reads a saved password.
 
 To update, run `brew upgrade --cask pulsereader`, or install the newer download over the old one.
+
+### Linux
+
+PulseReader needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later), on x86_64 or arm64.
+
+| How | What to do |
+|---|---|
+| Debian or Ubuntu | Download [the x86_64 package](https://github.com/PulseReader/PulseReader/releases/latest/download/PulseReader-linux-x86_64.deb) or [the arm64 package](https://github.com/PulseReader/PulseReader/releases/latest/download/PulseReader-linux-aarch64.deb), then run `sudo apt install ./PulseReader-linux-x86_64.deb`. |
+| Other distributions | Download [the x86_64 archive](https://github.com/PulseReader/PulseReader/releases/latest/download/PulseReader-linux-x86_64.tar.gz) or [the arm64 archive](https://github.com/PulseReader/PulseReader/releases/latest/download/PulseReader-linux-aarch64.tar.gz), unpack it and run `PulseReader/install.sh`. It installs into `~/.local`. |
+
+It needs a Vulkan driver, and a keyring such as GNOME Keyring or KWallet to save passwords. On GNOME it runs through XWayland, so that the window has a title bar.
 
 ## Run it from source
 
@@ -55,9 +68,9 @@ The second command builds the same program and opens it as `PulseReader.app`, wi
 
 ## Make a release
 
-Set the version in `Cargo.toml`, commit, push, then push a tag that matches, such as `v0.1.0`. `release/publish.sh` in the PulseReader folder does this for the app, the terminal app and the MCP server, and updates Homebrew. The workflow in `.github/workflows/release.yml` builds for Apple silicon and Intel and attaches the installer and the disk image to a GitHub release.
+Set the version in `Cargo.toml`, commit, push, then push a tag that matches, such as `v0.1.0`. `release/publish.sh` in the PulseReader folder does this for the app, the terminal app and the MCP server, and updates Homebrew. The workflow in `.github/workflows/release.yml` builds for Apple silicon and Intel and for Linux on x86_64 and arm64, and attaches the files to a GitHub release.
 
-To build the same two files on this Mac, into `dist/`:
+To build the release files for the system you are on, into `dist/` (the installer and disk image on a Mac, the `.deb` and `.tar.gz` on Linux):
 
 ```sh
 bash package.sh
@@ -75,11 +88,11 @@ To sign and notarize, you need an Apple Developer account. On this Mac, set `SIG
 
 ## Where it keeps things
 
-| What | macOS |
-|---|---|
-| Projects, sources and settings | the database `pulse_settings` opens |
-| Passwords and passphrases | Keychain, through `pulse_ssh` |
-| Diagnostic log | `~/Library/Logs/PulseReader/engine.log` |
+| What | macOS | Linux |
+|---|---|---|
+| Projects, sources and settings | the database `pulse_settings` opens | the same |
+| Passwords and passphrases | Keychain, through `pulse_ssh` | the desktop's keyring, through `pulse_ssh` |
+| Diagnostic log | `~/Library/Logs/PulseReader/engine.log` | `~/.local/state/pulsereader/engine.log` |
 
 ## In this folder
 
