@@ -11,7 +11,7 @@ use gpui::{
 };
 use pulse_core::{
     Change, Counts, FileId, Filter, LineId, Location, MIXED_FORMATS, Overview, Row, SourceId,
-    Status, UNMAPPED, about_message, phrase,
+    Status, UNMAPPED, about_message, phrase, unpacked_name,
 };
 use pulse_design::*;
 use pulse_engine::{Command, Goto, Update};
@@ -63,7 +63,7 @@ pub struct Viewer {
     drawn: u64,
     scrolling: bool,
     picked: Option<LineId>,
-    paused_at: Option<usize>,
+    paused_at: Option<i64>,
     reveal: Option<LineId>,
     around: Option<Around>,
     searched: bool,
@@ -86,6 +86,23 @@ fn file_of(key: &str) -> Option<FileId> {
         source: SourceId(source.parse().ok()?),
         file: file.parse().ok()?,
     })
+}
+
+fn gets_new_lines(
+    overview: &Overview,
+    status: &HashMap<SourceId, Status>,
+    sources: &[&pulse_core::Source],
+) -> bool {
+    sources.is_empty()
+        || sources.iter().any(|source| {
+            let packed = overview
+                .sources
+                .iter()
+                .find(|held| held.source == source.id)
+                .and_then(|held| held.files.last())
+                .is_some_and(|file| unpacked_name(&file.name) != file.name);
+            !packed && status.get(&source.id) != Some(&Status::Stopped)
+        })
 }
 
 fn total_lines(overview: &Overview) -> usize {
@@ -178,9 +195,10 @@ impl Viewer {
                         prefs::keep(cx, |layout| layout.columns = columns);
                     }
                     LogTableEvent::FollowStopped => {
-                        this.paused_at = Some(total_lines(&this.model.read(cx).overview));
+                        this.paused_at = Some(this.model.read(cx).overview.arrived);
                     }
                     LogTableEvent::Selected(key) => this.picked = this.line_id(*key),
+                    LogTableEvent::CopyRequested => this.copy_lines(cx),
                     LogTableEvent::ReachedTop if this.start == 0 => this.load_earlier(cx),
                     LogTableEvent::Needs(row) => this.scroll(Goto::Row(*row), cx),
                     _ => {}
@@ -258,8 +276,27 @@ impl Viewer {
             .update(cx, |search, cx| search.start_search(window, cx));
     }
 
+    fn copy_lines(&mut self, cx: &mut Context<Self>) {
+        let picked = self.table.read(cx).picked();
+        let model = self.model.read(cx);
+        if let Some(session) = model.session {
+            model.send(Command::Copy {
+                session,
+                spans: picked
+                    .spans
+                    .into_iter()
+                    .map(|(from, to)| (convert::key_line(from), convert::key_line(to)))
+                    .collect(),
+                left_out: picked.left_out.into_iter().map(convert::key_line).collect(),
+            });
+        }
+    }
+
     fn on_model(&mut self, event: &ModelEvent, cx: &mut Context<Self>) {
         match event {
+            ModelEvent::Copied { lines, total } => self
+                .table
+                .update(cx, |table, cx| table.show_copied(*lines, *total, cx)),
             ModelEvent::Opening => self.reset(cx),
             ModelEvent::Opened => self.refilter(cx),
             ModelEvent::Arrived(update) => match update.as_ref() {
@@ -293,6 +330,10 @@ impl Viewer {
                     (self.start, self.length, self.shown) = (*start, *length, *total);
                     self.take_earlier(*trimmed, rows, cx);
                     self.take_counts(counts, cx);
+                }
+                Update::LoadingEarlier { loading, .. } => {
+                    self.table
+                        .update(cx, |table, cx| table.set_loading_earlier(*loading, cx));
                 }
                 Update::Hit { view, line, .. } if *view == self.number => {
                     let key = convert::line_key(*line);
@@ -390,6 +431,10 @@ impl Viewer {
         let fields = &self.fields;
         let query = parse_query(&options.text, |name| {
             name == "level" || about_message(name) || fields.contains(name)
+        });
+        let filters_only = query.text.is_empty();
+        self.search.update(cx, |search, cx| {
+            search.set_filters_only(filters_only, cx);
         });
         let needle = if options.regex {
             query.text
@@ -946,7 +991,7 @@ impl Viewer {
                 self.scroll(Goto::Latest, cx);
             }
         } else {
-            self.paused_at = Some(total_lines(&self.model.read(cx).overview));
+            self.paused_at = Some(self.model.read(cx).overview.arrived);
         }
         self.table
             .update(cx, |table, cx| table.set_following(on, cx));
@@ -1041,6 +1086,7 @@ impl Render for Viewer {
         let selected = self.table.read(cx).selected().cloned();
         let banners = self.banners(cx);
         let footnote = self.misfits(cx);
+        let selection = self.table.update(cx, |table, cx| table.selection_bar(cx));
         let nothing = self.nothing(cx);
         let places = self.places(cx);
         let go =
@@ -1073,10 +1119,15 @@ impl Render for Viewer {
                 )
             }
         };
-        let missed = self.paused_at.map_or(0, |at| total.saturating_sub(at));
+        let fixed = model.ready && !gets_new_lines(&model.overview, &model.status, &sources);
+        let following = following && !fixed;
+        let missed = self
+            .paused_at
+            .map_or(0, |at| (model.overview.arrived - at).max(0));
         let status = match (following, missed) {
             _ if model.session.is_none() => String::new(),
             _ if !model.ready => "Loading".to_string(),
+            _ if fixed => "Not following".to_string(),
             (true, _) => "Following new lines".to_string(),
             (false, 0) => "Paused".to_string(),
             (false, n) => format!("{n} new since you paused"),
@@ -1284,6 +1335,7 @@ impl Render for Viewer {
                                         )
                                     }),
                             )
+                            .children(selection)
                             .children(footnote)
                             .child(
                                 StatusBar::new()
@@ -1297,11 +1349,12 @@ impl Render for Viewer {
                                                 "Follow new lines"
                                             },
                                         )
-                                        .kind(if following {
+                                        .kind(if following || fixed {
                                             ButtonKind::Outlined
                                         } else {
                                             ButtonKind::Primary
                                         })
+                                        .disabled(fixed)
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.follow(!following, cx)
@@ -1313,5 +1366,65 @@ impl Render for Viewer {
                     ),
             )
             .children(refusal(&self.model, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pulse_core::{FileOverview, Load, SourceOverview, Workspace};
+
+    use super::*;
+
+    fn overview(source: SourceId, names: &[&str]) -> Overview {
+        let files = names
+            .iter()
+            .enumerate()
+            .map(|(ix, name)| FileOverview {
+                file: FileId {
+                    source,
+                    file: ix as u32,
+                },
+                name: (*name).into(),
+                lines: 1,
+                start: 0,
+                end: 0,
+                bins: Vec::new(),
+            })
+            .collect();
+        Overview {
+            span: None,
+            has_earlier: false,
+            arrived: 0,
+            bin: 1,
+            sources: vec![SourceOverview {
+                source,
+                format: None,
+                misfits: 0,
+                files,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_log_that_cannot_grow_is_not_followed() {
+        let mut workspace = Workspace::default();
+        workspace.settle();
+        workspace
+            .add_source(
+                UNMAPPED,
+                Location::ThisComputer,
+                "/l",
+                "a.log",
+                Load::Everything,
+            )
+            .unwrap();
+        let source = &workspace.sources[0];
+        let plain = overview(source.id, &["a.log.1.gz", "a.log"]);
+        let packed = overview(source.id, &["a.log.gz"]);
+        let as_is = |status| HashMap::from([(source.id, status)]);
+        let following = as_is(Status::Following);
+        assert!(gets_new_lines(&plain, &following, &[source]));
+        assert!(!gets_new_lines(&plain, &as_is(Status::Stopped), &[source]));
+        assert!(!gets_new_lines(&packed, &following, &[source]));
     }
 }

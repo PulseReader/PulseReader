@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui::SharedString;
 use pulse_core as core;
@@ -17,6 +17,16 @@ pub fn line_key(id: core::LineId) -> u128 {
     let file = u128::from(id.file) & ((1 << 14) - 1);
     let offset = u128::from(id.offset) & ((1 << 48) - 1);
     at << 85 | source << 62 | file << 48 | offset
+}
+
+pub fn key_line(key: u128) -> core::LineId {
+    let limit = 1i64 << 42;
+    core::LineId {
+        at: (key >> 85) as i64 - limit,
+        source: core::SourceId((key >> 62) as u32 & ((1 << 23) - 1)),
+        file: (key >> 48) as u32 & ((1 << 14) - 1),
+        offset: key as u64 & ((1 << 48) - 1),
+    }
 }
 
 pub fn severity(severity: &core::Severity) -> design::Severity {
@@ -40,7 +50,7 @@ pub fn line(line: &core::Line, source: SharedString, file: SharedString) -> Rc<d
             .map(|(name, value)| {
                 (
                     SharedString::from(name.clone()),
-                    SharedString::from(value.clone()),
+                    SharedString::from(Arc::<str>::from(value)),
                 )
             })
             .collect(),
@@ -151,5 +161,6 @@ mod tests {
         ids.sort();
         let keys: Vec<_> = ids.iter().map(|id| line_key(*id)).collect();
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(keys.iter().zip(ids).all(|(key, id)| key_line(*key) == id));
     }
 }

@@ -1,12 +1,13 @@
 #!/bin/sh
 set -e
 
-root=$(cd "$(dirname "$0")/../../.." && pwd)
-cd "$root"
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$here"
 cargo build -p pulse_app
-program=${CARGO_TARGET_DIR:-$root/target}/debug/PulseReader
+target=${CARGO_TARGET_DIR:-$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')}
+program=$target/debug/PulseReader
 
-icon=$root/design/assets/logo/pulsereader.icns
+icon=$here/assets/pulsereader.icns
 app=$(dirname "$program")/bundle/PulseReader.app
 inside=$app/Contents/MacOS/PulseReader
 

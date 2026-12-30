@@ -4,11 +4,11 @@ The PulseReader window. It draws the screens with `pulse_design` and gets everyt
 
 ## Run it
 
-From the PulseReader folder:
+From this folder:
 
 ```sh
-cargo run -p pulse_app
-crates/pulse_app/scripts/run-mac.sh
+cargo run
+scripts/run-mac.sh
 ```
 
 The second command builds the same program and opens it as `PulseReader.app`, with its icon in the Dock.
@@ -34,4 +34,4 @@ The second command builds the same program and opens it as `PulseReader.app`, wi
 | `question.rs` | The questions a server asks |
 | `convert.rs` | Turning engine values into what the components draw |
 
-`pulse_design` and `pulse_settings` are used from the folders next to this one, so build from the PulseReader folder.
+The other crates, `pulse_design` among them, come from GitHub. Inside the PulseReader folder, `.cargo/config.toml` swaps in the folders on this computer. `assets/pulsereader.icns` is the Dock icon.

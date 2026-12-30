@@ -10,7 +10,7 @@ mod settings;
 mod ui;
 mod viewer;
 
-use std::{borrow::Cow, env, path::PathBuf, sync::Arc, time::Duration};
+use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, Global, TitlebarOptions, Window, WindowBounds,
@@ -77,6 +77,7 @@ fn parts() -> Parts {
         this_computer: Arc::new(pulse_sources::LocalFiles::new()),
         servers: model::servers(),
         formats: pulse_parsers::built_in(convert::parser_zone()),
+        zone: convert::parser_zone(),
         keeper,
         diagnostics: log_path().map(Diagnostics::at),
         window: pulse_engine::WINDOW,
@@ -163,25 +164,6 @@ impl Render for Root {
     }
 }
 
-fn load_fonts(cx: &App) {
-    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../design/assets/fonts");
-    let fonts: Vec<Cow<'static, [u8]>> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|ext| ext == "ttf" || ext == "otf")
-        })
-        .filter_map(|path| std::fs::read(path).ok())
-        .map(Cow::Owned)
-        .collect();
-    if let Err(error) = cx.text_system().add_fonts(fonts) {
-        eprintln!("Couldn't load the fonts in {folder}: {error}");
-    }
-}
-
 fn open_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
     cx.open_window(
@@ -240,7 +222,7 @@ fn main() {
         }
     });
     application.run(move |cx: &mut App| {
-        load_fonts(cx);
+        app::load_fonts(cx);
         pulse_design::init(false, cx);
         app::install(cx);
         prefs::install(cx);

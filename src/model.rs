@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
-use gpui::{Context, EventEmitter, SharedString, Task};
+use gpui::{ClipboardItem, Context, EventEmitter, SharedString, Task};
 use pulse_core::{
     Change, FileSet, Location, Overview, Problem, Project, ProjectId, Question, Server, Servers,
     SessionId, Source, SourceId, Status, UNMAPPED, Workspace,
@@ -31,6 +31,7 @@ pub enum ModelEvent {
     Opening,
     Opened,
     Arrived(Rc<Update>),
+    Copied { lines: usize, total: usize },
 }
 
 pub struct Listing {
@@ -195,8 +196,20 @@ impl Model {
                     self.refuse(log.location.clone(), problem, cx);
                 }
             }
+            Update::Copied {
+                session,
+                text,
+                lines,
+                total,
+            } => {
+                if mine(&session) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.emit(ModelEvent::Copied { lines, total });
+                }
+            }
             Update::Rows { session, .. }
             | Update::Earlier { session, .. }
+            | Update::LoadingEarlier { session, .. }
             | Update::Hit { session, .. }
                 if !mine(&session) => {}
             Update::Overview { .. }
