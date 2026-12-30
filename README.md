@@ -1,6 +1,32 @@
-# pulse_app
+<p align="center">
+  <img src="docs/logo.svg" alt="PulseReader logo" width="96">
+</p>
 
-The PulseReader window. It draws the screens with `pulse_design` and gets everything on them from `pulse_engine`.
+<h1 align="center">PulseReader</h1>
+
+<p align="center">Read, search and follow log files, on your Mac or on a server over SSH.</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/viewer-dark.png">
+    <img src="docs/viewer.png" alt="The log viewer: a search for timeout across three logs, a timeline with errors in red, and the chosen line's fields" width="100%">
+  </picture>
+</p>
+
+This repository is the PulseReader window. It draws the screens with [`pulse_design`](https://github.com/PulseReader/design) and gets everything on them from [`pulse_engine`](https://github.com/PulseReader/pulse_engine). There is also a [terminal app](https://github.com/PulseReader/pulse_tui) and an [MCP server](https://github.com/PulseReader/pulse_mcp) for AI assistants. The screenshots show made-up logs.
+
+## What it does
+
+- Opens files or whole folders. Rotated files such as `app.log` and `app.log.1` are read as one log, and `.gz`, `.bz2`, `.xz`, `.zst` and `.lz4` files open as they are.
+- Reads JSON lines, syslog, logfmt, console and access logs, or a pattern of your own.
+- Searches by text, regular expression or field, such as `status>=500`, and narrows by level and time.
+- Follows new lines as they're written.
+- Reads logs on a server over SSH, signing in with your agent, a key file or a password. Passwords are kept in the Keychain.
+- Groups logs into projects, in a light or a dark theme.
+
+| Your sources | Connect to a server |
+| --- | --- |
+| <img src="docs/sources.png" alt="Logs on this computer and on a server, grouped into projects"> | <img src="docs/ssh.png" alt="The form for connecting to a server over SSH"> |
 
 ## Install
 
