@@ -37,7 +37,12 @@ impl Questions {
         }
         let wants_text = matches!(
             next,
-            Some((_, Question::Password { .. } | Question::Passphrase { .. }))
+            Some((
+                _,
+                Question::Password { .. }
+                    | Question::Passphrase { .. }
+                    | Question::SecretKey { .. }
+            ))
         );
         self.shown = id;
         self.secret = None;
@@ -124,6 +129,15 @@ impl Render for Questions {
                 )
                 .into(),
                 "Unlock",
+            ),
+            Question::SecretKey { bucket, id } => (
+                if id.is_empty() {
+                    format!("Account key for {bucket}").into()
+                } else {
+                    format!("Secret access key for {id}").into()
+                },
+                "It’s saved in your system keychain once it works.".into(),
+                "Sign in",
             ),
         };
         let fingerprint = match question {

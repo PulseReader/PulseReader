@@ -1,3 +1,6 @@
+mod cloud;
+mod folders;
+
 use std::{
     collections::HashSet,
     fs,
@@ -6,8 +9,9 @@ use std::{
 };
 
 use gpui::{
-    App, Context, Entity, EventEmitter, ExternalPaths, FontWeight, PathPromptOptions, SharedString,
-    Subscription, Window, div, prelude::*, px,
+    App, Context, Entity, EventEmitter, ExternalPaths, Focusable as _, FontWeight,
+    PathPromptOptions, ScrollHandle, SharedString, Subscription, Window, div, point, prelude::*,
+    px,
 };
 use pulse_core::{Load, Location, ProjectId, Server, SignIn, base_name};
 use pulse_design::*;
@@ -15,9 +19,11 @@ use pulse_engine::{Command, Update};
 
 use crate::{
     Go, Screen,
-    model::{Listing, Model, ModelEvent},
+    model::{Model, ModelEvent},
     ui::{long_path, page, short_path, size_text, stack},
 };
+use cloud::{CloudForm, sign_note};
+use folders::{Picks, up_from};
 
 const LINES: usize = 10_000;
 
@@ -28,6 +34,8 @@ enum Mode {
     Local,
     Host(usize),
     New,
+    Bucket(usize),
+    NewBucket,
 }
 
 fn sign_in_note(server: &Server) -> String {
@@ -52,6 +60,7 @@ pub struct Connect {
     problem: SharedString,
     connecting: Option<String>,
     stalled: bool,
+    cloud: CloudForm,
     chosen: Vec<(PathBuf, u64)>,
     span: Option<usize>,
     _subscriptions: Vec<Subscription>,
@@ -69,16 +78,27 @@ impl Connect {
         let user = input("User", "");
         let key = input("Private key file", "~/.ssh/id_ed25519");
         let folder = input("Folder to look in", "/var/log");
+        let cloud = CloudForm::new(window, cx);
         let mut subscriptions: Vec<Subscription> = [&host, &port, &user, &key, &folder]
+            .into_iter()
+            .cloned()
+            .chain(cloud.inputs())
             .map(|input| {
-                cx.subscribe(input, |this, _, event, cx| {
+                cx.subscribe(&input, |this, _, event, cx| {
                     if *event == TextInputEvent::Changed {
                         this.problem = SharedString::default();
                         cx.notify();
                     }
                 })
             })
-            .into();
+            .collect();
+        for input in cloud.inputs() {
+            subscriptions.push(cx.subscribe(&input, |this, input, event, cx| match event {
+                TextInputEvent::Changed if input == this.cloud.address() => this.absorb_address(cx),
+                TextInputEvent::Submitted => this.connect_cloud(cx),
+                _ => {}
+            }));
+        }
         subscriptions.push(cx.observe(&model, |this, model, cx| {
             if model.read(cx).problem.is_some() {
                 this.stalled = true;
@@ -102,6 +122,19 @@ impl Connect {
                 });
                 cx.emit(Go(Screen::Files));
             }
+            if let Update::BucketConnected(name) = update.as_ref()
+                && this.connecting.as_deref() == Some(name)
+            {
+                this.connecting = None;
+                let location = Location::Cloud(name.clone());
+                let folder = this.cloud.opening.clone();
+                this.model.update(cx, |model, cx| {
+                    let warning = model.problem.clone();
+                    model.browse(location, folder, cx);
+                    model.problem = warning;
+                });
+                cx.emit(Go(Screen::Files));
+            }
         }));
         Self {
             model,
@@ -117,6 +150,7 @@ impl Connect {
             problem: SharedString::default(),
             connecting: None,
             stalled: false,
+            cloud,
             chosen: Vec::new(),
             span: None,
             _subscriptions: subscriptions,
@@ -126,6 +160,11 @@ impl Connect {
     pub fn entered(&mut self, cx: &mut Context<Self>) {
         self.problem = SharedString::default();
         self.connecting = None;
+        if let Mode::Bucket(at) = self.mode
+            && self.model.read(cx).workspace.buckets.len() <= at
+        {
+            self.mode = Mode::Local;
+        }
         self.model.update(cx, |model, cx| {
             model.dismiss_problem(cx);
             model.send(Command::ListServers);
@@ -269,6 +308,14 @@ impl Connect {
         self.connecting = None;
         let server = match mode {
             Mode::Local => return cx.notify(),
+            Mode::Bucket(at) => {
+                self.pick_bucket(Some(at), cx);
+                return cx.notify();
+            }
+            Mode::NewBucket => {
+                self.pick_bucket(None, cx);
+                return cx.notify();
+            }
             Mode::Host(ix) => self.model.read(cx).servers.get(ix).cloned(),
             Mode::New => None,
         };
@@ -600,11 +647,30 @@ impl Render for Connect {
                     )
             })
             .collect();
-        let body = if mode == Mode::Local {
-            self.local(cx)
-        } else {
-            self.remote(cx)
+        let body = match mode {
+            Mode::Local => self.local(cx),
+            Mode::Host(_) | Mode::New => self.remote(cx),
+            Mode::Bucket(_) | Mode::NewBucket => self.cloud_body(cx),
         };
+        let saved: Vec<(String, String)> = self
+            .model
+            .read(cx)
+            .workspace
+            .buckets
+            .iter()
+            .map(|bucket| (bucket.name.clone(), sign_note(bucket)))
+            .collect();
+        let buckets: Vec<_> = saved
+            .into_iter()
+            .enumerate()
+            .map(|(at, (name, note))| {
+                NavItem::new(("bucket", at), name, mode == Mode::Bucket(at))
+                    .note(note)
+                    .on_select(
+                        cx.listener(move |this, _: &(), _, cx| this.pick(Mode::Bucket(at), cx)),
+                    )
+            })
+            .collect();
 
         page(cx)
             .child(
@@ -621,6 +687,8 @@ impl Render for Connect {
                     .min_h_0()
                     .child(
                         side_panel(cx)
+                            .id("places")
+                            .overflow_y_scroll()
                             .w(px(320.))
                             .px(px(20.))
                             .py(px(28.))
@@ -660,6 +728,32 @@ impl Render for Connect {
                                     } else {
                                         "Servers in your ~/.ssh/config appear here automatically."
                                     }),
+                            )
+                            .child(
+                                stack(2.)
+                                    .child(
+                                        div()
+                                            .ml(px(12.))
+                                            .mb(px(6.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Cloud storage"),
+                                    )
+                                    .children(buckets)
+                                    .child(
+                                        NavItem::new(
+                                            "new-bucket",
+                                            "New bucket",
+                                            mode == Mode::NewBucket,
+                                        )
+                                        .accent()
+                                        .on_select(
+                                            cx.listener(|this, _: &(), window, cx| {
+                                                this.pick(Mode::NewBucket, cx);
+                                                let address = this.cloud.address();
+                                                window.focus(&address.focus_handle(cx), cx);
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
                     .child(
@@ -753,7 +847,8 @@ pub struct Files {
     path: Entity<TextInput>,
     find: Entity<TextInput>,
     shown_for: Option<(Location, String)>,
-    ticked: HashSet<String>,
+    picks: Picks,
+    scroll: ScrollHandle,
     open: HashSet<String>,
     span: Option<usize>,
     follow: bool,
@@ -778,7 +873,11 @@ fn covers(set: &pulse_core::FileSet) -> String {
 
 impl Files {
     pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let path = cx.new(|cx| TextInput::new("Folder", window, cx).mono());
+        let path = cx.new(|cx| {
+            TextInput::new("Folder", window, cx)
+                .mono()
+                .placeholder("Type a folder and press Return")
+        });
         let find = cx.new(|cx| {
             TextInput::new("Find a log by name", window, cx)
                 .icon(IconName::Search)
@@ -790,7 +889,12 @@ impl Files {
                 if *event == TextInputEvent::Submitted
                     && let Some((location, _)) = this.shown_for.clone()
                 {
-                    let folder = long_path(path.read(cx).text()).display().to_string();
+                    let typed = path.read(cx).text();
+                    let folder = match location {
+                        Location::Cloud(_) => typed.trim().trim_matches('/').to_string(),
+                        Location::Server(_) => typed.trim().to_string(),
+                        Location::ThisComputer => long_path(typed).display().to_string(),
+                    };
                     this.model
                         .update(cx, |model, cx| model.browse(location, folder, cx));
                 }
@@ -805,12 +909,17 @@ impl Files {
             path,
             find,
             shown_for: None,
-            ticked: HashSet::new(),
+            picks: Picks::default(),
+            scroll: ScrollHandle::new(),
             open: HashSet::new(),
             span: None,
             follow: true,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn forget_picks(&mut self) {
+        self.picks.clear();
     }
 
     fn follow_listing(&mut self, model: &Entity<Model>, cx: &mut Context<Self>) {
@@ -825,30 +934,38 @@ impl Files {
         if self.shown_for.as_ref() == Some(&wanted) {
             return;
         }
+        if matches!(&self.shown_for, Some((shown, _)) if *shown != wanted.0) {
+            self.picks.clear();
+        }
         let text = match &wanted.0 {
             Location::ThisComputer => short_path(&PathBuf::from(&wanted.1)),
-            Location::Server(_) => wanted.1.clone(),
+            Location::Server(_) | Location::Cloud(_) => wanted.1.clone(),
         };
         self.shown_for = Some(wanted);
-        self.ticked.clear();
         self.open.clear();
+        self.scroll.set_offset(point(px(0.), px(0.)));
         self.path.update(cx, |input, cx| input.set_text(text, cx));
         self.find.update(cx, |input, cx| input.set_text("", cx));
     }
 
+    fn pick(&mut self, names: &[String], on: bool, cx: &mut Context<Self>) {
+        if let Some(listing) = &self.model.read(cx).listing {
+            for set in listing.sets.iter().filter(|set| names.contains(&set.name)) {
+                self.picks.put(&listing.folder, set, on);
+            }
+        }
+    }
+
     fn add(&mut self, cx: &mut Context<Self>) {
+        let Some((location, _)) = self.shown_for.clone() else {
+            return;
+        };
         let load = load_for(self.span);
         let follow = self.follow;
-        let ticked = self.ticked.clone();
+        let sets = self.picks.take();
         self.model.update(cx, |model, cx| {
-            let Some(Listing { location, sets, .. }) = model.listing.take() else {
-                return;
-            };
+            model.listing = None;
             let project = model.current();
-            let sets: Vec<_> = sets
-                .into_iter()
-                .filter(|set| ticked.contains(&set.name))
-                .collect();
             if !follow {
                 model.quiet(
                     project,
@@ -866,9 +983,9 @@ impl Files {
                         .collect(),
                     load,
                 }),
-                Location::Server(server) => model.send(Command::AddRemote {
+                location => model.send(Command::AddRemote {
                     project,
-                    server,
+                    location,
                     sets,
                     load,
                 }),
@@ -894,6 +1011,15 @@ impl Render for Files {
                     .find(|server| server.name == *name)
                     .map(|server| format!("Connected as {}", server.user)),
             ),
+            Some(Location::Cloud(name)) => (
+                format!("Choose logs in {name}"),
+                model
+                    .workspace
+                    .buckets
+                    .iter()
+                    .find(|bucket| bucket.name == *name)
+                    .map(|bucket| bucket.provider.label().to_string()),
+            ),
             _ => ("Choose logs on this computer".to_string(), None),
         };
         let listed = model.listing.as_ref();
@@ -914,11 +1040,16 @@ impl Render for Files {
             })
             .collect();
         let names: Rc<Vec<String>> = Rc::new(seen.iter().map(|set| set.name.clone()).collect());
+        let remote = matches!(location, Some(Location::Server(_) | Location::Cloud(_)));
+        let up = self
+            .shown_for
+            .as_ref()
+            .and_then(|(location, folder)| up_from(location, folder));
         let now = crate::ui::now();
         let shown: Vec<FileSet> = seen
             .iter()
             .map(|set| {
-                let on = self.ticked.contains(&set.name);
+                let on = self.picks.holds(set);
                 FileSet {
                     name: set.name.clone().into(),
                     covers: covers(set).into(),
@@ -950,12 +1081,12 @@ impl Render for Files {
                 }
             })
             .collect();
-        let picked: Vec<u64> = all
-            .iter()
-            .filter(|set| self.ticked.contains(&set.name))
-            .flat_map(|set| set.files.iter().filter(|f| f.can_read).map(|f| f.size))
-            .collect();
+        let picked = self.picks.sizes();
         let total = size_text(picked.iter().sum());
+        let outside = listed.is_some_and(|listing| {
+            let here = listing.sets.iter().filter(|set| self.picks.holds(set));
+            self.picks.len() > here.count()
+        });
         let (summary, about) = match picked.len() {
             0 => (
                 "Select a log to load".to_string(),
@@ -963,7 +1094,11 @@ impl Render for Files {
             ),
             n => (
                 format!("{} selected", count(n, "file")),
-                format!("{total} in all"),
+                match self.picks.folders() {
+                    1 if outside => format!("{total} in all, in another folder"),
+                    1 => format!("{total} in all"),
+                    folders => format!("{total} in all, from {}", count(folders, "folder")),
+                },
             ),
         };
         let span = self.span.unwrap_or(0);
@@ -971,6 +1106,11 @@ impl Render for Files {
         let warning = listed
             .and(failed.clone())
             .map(|warning| div().text_color(t.error).child(warning));
+        let tiles = location
+            .as_ref()
+            .zip(listed)
+            .filter(|_| remote)
+            .and_then(|(location, listing)| self.folder_tiles(location, listing, cx));
         let body = if waiting {
             div()
                 .text_color(t.muted)
@@ -982,7 +1122,11 @@ impl Render for Files {
                 .into_any_element()
         } else if all.is_empty() {
             div()
-                .child("There are no log files in this folder.")
+                .child(if tiles.is_some() {
+                    "There are no log files here. Open a folder above to find more."
+                } else {
+                    "There are no log files in this folder."
+                })
                 .into_any_element()
         } else if shown.is_empty() {
             div()
@@ -1010,29 +1154,18 @@ impl Render for Files {
                                 this.open.remove(&name);
                             }
                         }
-                        FileSetEvent::ToggleAll { on } => {
-                            for name in names.iter() {
-                                if on {
-                                    this.ticked.insert(name.clone());
-                                } else {
-                                    this.ticked.remove(name);
-                                }
-                            }
-                        }
+                        FileSetEvent::ToggleAll { on } => this.pick(&names, on, cx),
                         FileSetEvent::ToggleSet { set, on }
                         | FileSetEvent::ToggleFile { set, on, .. } => {
-                            let name = names[set].clone();
-                            if on {
-                                this.ticked.insert(name);
-                            } else {
-                                this.ticked.remove(&name);
-                            }
+                            this.pick(std::slice::from_ref(&names[set]), on, cx)
                         }
                     }
                     cx.notify();
                 }))
                 .into_any_element()
         };
+
+        let cloud = matches!(location, Some(Location::Cloud(_))) && !waiting && listed.is_some();
 
         page(cx)
             .child(
@@ -1060,16 +1193,34 @@ impl Render for Files {
                             .flex_1()
                             .min_w_0()
                             .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
                             .px(px(28.))
                             .py(px(24.))
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .gap(px(10.))
+                                    .when(remote, |this| {
+                                        this.child(
+                                            Button::new("up", "Up one folder")
+                                                .icon(IconName::ChevronUp)
+                                                .disabled(up.is_none())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(folder) = up.clone()
+                                                        && let Some((location, _)) =
+                                                            this.shown_for.clone()
+                                                    {
+                                                        this.open_folder(location, folder, cx)
+                                                    }
+                                                })),
+                                        )
+                                    })
                                     .child(div().flex_1().child(self.path.clone()))
                                     .child(div().w(px(300.)).child(self.find.clone())),
                             )
                             .children(warning)
+                            .children(tiles)
                             .child(body),
                     )
                     .child(
@@ -1090,7 +1241,19 @@ impl Render for Files {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(summary),
                                     )
-                                    .child(div().text_color(t.muted).child(about)),
+                                    .child(div().text_color(t.muted).child(about))
+                                    .when(outside, |this| {
+                                        this.child(
+                                            div().flex().ml(px(-5.)).child(
+                                                Button::new("clear", "Clear selection")
+                                                    .link()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.picks.clear();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                        )
+                                    }),
                             )
                             .child({
                                 let this = cx.entity();
@@ -1119,6 +1282,26 @@ impl Render for Files {
                                             .size(ButtonSize::Large)
                                             .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
                                     ),
+                                )
+                            })
+                            .when(cloud, |this| {
+                                this.child(
+                                    stack(6.)
+                                        .child(
+                                            div().flex().child(
+                                                Button::new(
+                                                    "every-file",
+                                                    "Add every file in this folder",
+                                                )
+                                                .size(ButtonSize::Medium)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.add_folder(cx)
+                                                })),
+                                            ),
+                                        )
+                                        .child(div().text_size(px(13.)).text_color(t.muted).child(
+                                            "Includes folders inside it, and reads new files as they arrive.",
+                                        )),
                                 )
                             }),
                     ),

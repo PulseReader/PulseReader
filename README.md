@@ -4,7 +4,7 @@
 
 <h1 align="center">PulseReader</h1>
 
-<p align="center">Read, search and follow log files, on your Mac or on a server over SSH.</p>
+<p align="center">Read, search and follow log files, on your Mac, on a server over SSH or in cloud storage.</p>
 
 <p align="center">
   <picture>
@@ -22,11 +22,13 @@ This repository is the PulseReader window. It draws the screens with [`pulse_des
 - Searches by text, regular expression or field, such as `status>=500`, and narrows by level and time.
 - Follows new lines as they're written.
 - Reads logs on a server over SSH, signing in with your agent, a key file or a password. Passwords are kept in the Keychain.
+- Reads logs straight from S3 and compatible stores, Google Cloud Storage and Azure Blob Storage, with this computer's sign-in or a key kept in the Keychain. Nothing there is changed.
+- Shows the folders on a server or in a bucket, so you can open them and pick logs from several at once.
 - Groups logs into projects, in a light or a dark theme.
 
-| Your sources | Connect to a server |
-| --- | --- |
-| <img src="docs/sources.png" alt="Logs on this computer and on a server, grouped into projects"> | <img src="docs/ssh.png" alt="The form for connecting to a server over SSH"> |
+| Your sources | Connect to a server | Open a bucket |
+| --- | --- | --- |
+| <img src="docs/sources.png" alt="Logs on this computer and on a server, grouped into projects"> | <img src="docs/ssh.png" alt="The form for connecting to a server over SSH"> | <img src="docs/cloud.png" alt="The form for opening logs in cloud storage"> |
 
 ## Install
 
@@ -79,6 +81,7 @@ To sign and notarize, you need an Apple Developer account. On this Mac, set `SIG
 |---|---|
 | Projects, sources and settings | the database `pulse_settings` opens |
 | Passwords and passphrases | Keychain, through `pulse_ssh` |
+| Cloud access keys | Keychain, through `pulse_cloud` |
 | Diagnostic log | `~/Library/Logs/PulseReader/engine.log` |
 
 ## In this folder
@@ -88,7 +91,9 @@ To sign and notarize, you need an Apple Developer account. On this Mac, set `SIG
 | `main.rs` | The window, the menu actions and starting the engine |
 | `model.rs` | What the screens share: the workspace and the open session |
 | `home.rs` | Your sources |
-| `add.rs` | Add source, and picking files on a server or in a folder |
+| `add.rs` | Add source, and picking files on a server, in a bucket or in a folder |
+| `add/cloud.rs` | The form for cloud storage |
+| `add/folders.rs` | The folders on the choose logs page, and the logs picked across them |
 | `viewer.rs` | The log viewer |
 | `settings.rs` | Project settings, formats and levels |
 | `question.rs` | The questions a server asks |
