@@ -10,8 +10,8 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 use pulse_core::{
-    Change, Counts, EVERY_FILE, FileId, Filter, LineId, Location, MIXED_FORMATS, Overview, Row,
-    SourceId, Status, UNMAPPED, about_message, phrase, unpacked_name,
+    Change, Counts, EVERY_FILE, FileId, Filter, LineId, Location, Overview, Row, SourceId, Status,
+    UNMAPPED, about_message, phrase, unpacked_name,
 };
 use pulse_design::*;
 use pulse_engine::{Command, Goto, Update};
@@ -960,34 +960,6 @@ impl Viewer {
             .collect()
     }
 
-    fn misfits(&self, cx: &mut Context<Self>) -> Option<Footnote> {
-        let model = self.model.read(cx);
-        let (lines, format) = model
-            .overview
-            .sources
-            .iter()
-            .find(|source| source.misfits > 0 && source.format.is_some())
-            .map(|source| (source.misfits, source.format.clone().unwrap_or_default()))?;
-        let format = match format.as_str() {
-            MIXED_FORMATS => "any known format".into(),
-            _ => format,
-        };
-        let text = if lines == 1 {
-            format!("1 line doesn’t fit {format}. It’s kept as plain text with the line above.")
-        } else {
-            format!(
-                "{lines} lines don’t fit {format}. They’re kept as plain text with the line above."
-            )
-        };
-        Some(
-            Footnote::new(text).child(
-                Button::new("format", "Change format")
-                    .link()
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Go(Screen::Settings)))),
-            ),
-        )
-    }
-
     fn follow(&mut self, on: bool, cx: &mut Context<Self>) {
         if on {
             self.paused_at = None;
@@ -1097,7 +1069,6 @@ impl Render for Viewer {
         let following = self.table.read(cx).is_following();
         let selected = self.table.read(cx).selected().cloned();
         let banners = self.banners(cx);
-        let footnote = self.misfits(cx);
         let selection = self.table.update(cx, |table, cx| table.selection_bar(cx));
         let nothing = self.nothing(cx);
         let places = self.places(cx);
@@ -1348,7 +1319,6 @@ impl Render for Viewer {
                                     }),
                             )
                             .children(selection)
-                            .children(footnote)
                             .child(
                                 StatusBar::new()
                                     .trailing(format!("{} of {total} lines", self.shown))
