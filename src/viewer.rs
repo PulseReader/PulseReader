@@ -10,8 +10,8 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 use pulse_core::{
-    Change, Counts, EVERY_FILE, FileId, Filter, LineId, Location, Overview, Row, SourceId, Status,
-    UNMAPPED, about_message, phrase, unpacked_name,
+    Change, Counts, EVERY_FILE, FileId, Filter, LineId, Location, MIXED_FORMATS, Overview, Row,
+    SourceId, Status, UNMAPPED, about_message, phrase, unpacked_name,
 };
 use pulse_design::*;
 use pulse_engine::{Command, Goto, Update};
@@ -55,6 +55,7 @@ pub struct Viewer {
     selection: Selection,
     hidden_files: HashSet<FileId>,
     hidden_levels: HashSet<String>,
+    only_unfit: bool,
     counts: Vec<(Level, usize)>,
     other: usize,
     shown: usize,
@@ -259,6 +260,7 @@ impl Viewer {
             selection: Selection::everything(at - DAY),
             hidden_files: HashSet::new(),
             hidden_levels: HashSet::new(),
+            only_unfit: false,
             counts: Vec::new(),
             other: 0,
             shown: 0,
@@ -364,6 +366,7 @@ impl Viewer {
         self.fields.clear();
         self.hidden_files.clear();
         self.hidden_levels.clear();
+        self.only_unfit = false;
         self.counts.clear();
         self.other = 0;
         self.shown = 0;
@@ -418,6 +421,7 @@ impl Viewer {
                 match_case: false,
                 regex: false,
                 only_matches: false,
+                only_unfit: false,
                 range,
                 hidden_files: HashSet::new(),
                 hidden_levels: HashSet::new(),
@@ -428,6 +432,7 @@ impl Viewer {
             match_case: options.match_case,
             regex: options.regex,
             only_matches: options.only_matches,
+            only_unfit: self.only_unfit,
             range,
             hidden_files: self.hidden_files.clone(),
             hidden_levels: self.hidden_levels.clone(),
@@ -800,6 +805,7 @@ impl Viewer {
         self.around = None;
         self.hidden_files.clear();
         self.hidden_levels.clear();
+        self.only_unfit = false;
         self.select_range(Selection::everything(0), cx);
         self.search.update(cx, |search, cx| search.set_text("", cx));
         self.refresh_timeline(cx);
@@ -960,6 +966,57 @@ impl Viewer {
             .collect()
     }
 
+    fn misfits(&self, cx: &mut Context<Self>) -> Option<Footnote> {
+        let told: Vec<_> = self
+            .model
+            .read(cx)
+            .overview
+            .sources
+            .iter()
+            .filter(|source| source.misfits > 0)
+            .filter_map(|source| Some((source.misfits, source.format.clone()?)))
+            .collect();
+        let lines: usize = told.iter().map(|(lines, _)| lines).sum();
+        let filtered = self.only_unfit && self.around.is_none();
+        if lines == 0 && !filtered {
+            return None;
+        }
+        let same = told.windows(2).all(|pair| pair[0].1 == pair[1].1);
+        let format = match told.first() {
+            Some((_, format)) if same && format != MIXED_FORMATS => format.as_str(),
+            Some(_) if same => "any known format",
+            _ => "their format",
+        };
+        let text = if filtered {
+            format!("Showing only the lines that don’t fit {format}.")
+        } else if lines == 1 {
+            format!("1 line doesn’t fit {format}. It’s kept as plain text with the line above.")
+        } else {
+            format!(
+                "{lines} lines don’t fit {format}. They’re kept as plain text with the line above."
+            )
+        };
+        let show = match (filtered, lines) {
+            (true, _) => "Show all lines",
+            (false, 1) => "Show this line",
+            (false, _) => "Show these lines",
+        };
+        Some(
+            Footnote::new(text)
+                .child(
+                    Button::new("unfit", show).on_click(cx.listener(move |this, _, _, cx| {
+                        this.only_unfit = !filtered;
+                        this.filters_changed(cx);
+                    })),
+                )
+                .child(
+                    Button::new("format", "Change format")
+                        .link()
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Go(Screen::Settings)))),
+                ),
+        )
+    }
+
     fn follow(&mut self, on: bool, cx: &mut Context<Self>) {
         if on {
             self.paused_at = None;
@@ -1069,6 +1126,7 @@ impl Render for Viewer {
         let following = self.table.read(cx).is_following();
         let selected = self.table.read(cx).selected().cloned();
         let banners = self.banners(cx);
+        let footnote = self.misfits(cx);
         let selection = self.table.update(cx, |table, cx| table.selection_bar(cx));
         let nothing = self.nothing(cx);
         let places = self.places(cx);
@@ -1319,6 +1377,7 @@ impl Render for Viewer {
                                     }),
                             )
                             .children(selection)
+                            .children(footnote)
                             .child(
                                 StatusBar::new()
                                     .trailing(format!("{} of {total} lines", self.shown))
