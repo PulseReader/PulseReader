@@ -44,7 +44,7 @@ impl EventEmitter<Go> for Home {}
 fn place_name(location: &Location) -> SharedString {
     match location {
         Location::ThisComputer => "This computer".into(),
-        Location::Server(name) => name.clone().into(),
+        Location::Server(name) | Location::Cloud(name) => name.clone().into(),
     }
 }
 
@@ -62,7 +62,7 @@ fn groups(model: &Model, project: ProjectId) -> Vec<Group<'_>> {
         .map(|(location, logs)| {
             let statuses: Vec<_> = match location {
                 Location::ThisComputer => logs.iter().map(|(_, status)| *status).collect(),
-                Location::Server(_) => {
+                Location::Server(_) | Location::Cloud(_) => {
                     link::known(&model.workspace.sources, &model.status, &location)
                         .into_iter()
                         .map(|(_, status)| Some(status))
@@ -94,7 +94,7 @@ fn source_status(
             _ => count(folders.len(), "folder"),
         };
     }
-    link::describe(statuses).unwrap_or_else(|| match connected {
+    link::describe(location, statuses).unwrap_or_else(|| match connected {
         Some(at) => format!("Last connected {}", ago(at)),
         None => "Not connected yet".into(),
     })
@@ -107,8 +107,8 @@ fn log_status(group: &Group, status: Option<&Status>) -> (SharedString, bool) {
     let text = match status {
         Some(Status::Failed(problem)) => return (problem.what.clone().into(), true),
         Some(Status::Loading) => "Loading",
-        Some(Status::Following) if group.location == Location::ThisComputer => "Following",
-        Some(Status::Following) => "Streaming",
+        Some(Status::Following) if matches!(group.location, Location::Server(_)) => "Streaming",
+        Some(Status::Following) => "Following",
         Some(Status::Stopped) => "Not following",
         Some(Status::Disconnected | Status::Retrying { .. }) => "Disconnected",
         None if group.link == LinkState::Waiting => "Not connected",
@@ -204,7 +204,7 @@ impl Home {
         let Some(source) = model.workspace.source(id) else {
             return;
         };
-        let name = source.name.clone();
+        let name = model.label(source);
         let place = place_name(&source.location);
         let project = model.name_of(source.project);
         let dialog = cx.new(|cx| {
@@ -531,6 +531,7 @@ impl Render for Home {
                             .open(unfolded)
                             .logs(group.logs.len())
                             .remote(group.location != Location::ThisComputer)
+                            .cloud(matches!(group.location, Location::Cloud(_)))
                             .held(model.held.contains(&group.location))
                             .selected(Check::of(ticked.count(), group.logs.len()))
                             .on_event(cx.listener(move |this, event: &SourceEvent, window, cx| {
@@ -543,7 +544,7 @@ impl Render for Home {
                                     let (status, trouble) = log_status(&group, *status);
                                     LogEntry::new(
                                         format!("log-{}", log_id.0),
-                                        log.name.clone(),
+                                        model.label(log),
                                         about(model, log),
                                     )
                                     .source(group.name.clone(), group.link)
@@ -699,7 +700,7 @@ impl Render for Home {
                             })
                             .when(!any && self.creating.is_none(), |this| {
                                 this.child(PageTitle::new("Create a project to start").about(
-                                    "A project keeps related logs together, with its own formats and levels. Add files from this computer or a server to it.",
+                                    "A project keeps related logs together, with its own formats and levels. Add files from this computer, a server or cloud storage to it.",
                                 ))
                                 .child(
                                     div().flex().child(

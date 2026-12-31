@@ -76,6 +76,7 @@ fn parts() -> Parts {
     Parts {
         this_computer: Arc::new(pulse_sources::LocalFiles::new()),
         servers: model::servers(),
+        clouds: Arc::new(pulse_cloud::CloudClient::default()),
         formats: pulse_parsers::built_in(convert::parser_zone()),
         zone: convert::parser_zone(),
         keeper,
@@ -131,6 +132,9 @@ impl Root {
     fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
         if screen == Screen::Connect && self.screen != Screen::Connect {
             self.connect.update(cx, |connect, cx| connect.entered(cx));
+        }
+        if matches!(screen, Screen::Home | Screen::Viewer) {
+            self.files.update(cx, |files, _| files.forget_picks());
         }
         self.screen = screen;
         cx.global_mut::<Running>().screen = screen;

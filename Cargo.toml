@@ -1,6 +1,6 @@
 [package]
 name = "pulse_app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "The PulseReader window: the design's screens showing real logs through the engine"
 publish = false
@@ -15,6 +15,7 @@ pulse_engine = { git = "ssh://git@github.com/PulseReader/pulse_engine.git", bran
 pulse_parsers = { git = "ssh://git@github.com/PulseReader/pulse_parser.git", branch = "main" }
 pulse_sources = { git = "ssh://git@github.com/PulseReader/pulse_sources.git", branch = "main" }
 pulse_ssh = { git = "ssh://git@github.com/PulseReader/pulse_ssh.git", branch = "main" }
+pulse_cloud = { git = "ssh://git@github.com/PulseReader/pulse_cloud.git", branch = "main" }
 pulse_settings = { git = "ssh://git@github.com/PulseReader/pulse_settings.git", branch = "main" }
 pulse_design = { git = "ssh://git@github.com/PulseReader/design.git", branch = "main" }
 async-channel = "2"

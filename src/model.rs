@@ -9,7 +9,7 @@ use async_channel::{Receiver, Sender};
 use gpui::{ClipboardItem, Context, EventEmitter, SharedString, Task};
 use pulse_core::{
     Change, FileSet, Location, Overview, Problem, Project, ProjectId, Question, Server, Servers,
-    SessionId, Source, SourceId, Status, UNMAPPED, Workspace,
+    SessionId, Source, SourceId, Status, UNMAPPED, Workspace, set_label,
 };
 use pulse_design::{LevelSet, count};
 use pulse_engine::{Command, Update};
@@ -37,6 +37,7 @@ pub enum ModelEvent {
 pub struct Listing {
     pub location: Location,
     pub folder: String,
+    pub folders: Vec<String>,
     pub sets: Vec<FileSet>,
 }
 
@@ -55,6 +56,7 @@ pub struct Model {
     pub servers: Vec<Server>,
     pub browsing: Option<(Location, String)>,
     pub listing: Option<Listing>,
+    came_from: Option<Listing>,
     pub problem: Option<Problem>,
     pub refused: Option<Problem>,
     pub held: HashSet<Location>,
@@ -105,6 +107,7 @@ impl Model {
             servers: Vec::new(),
             browsing: None,
             listing: None,
+            came_from: None,
             problem: None,
             refused: None,
             held: HashSet::new(),
@@ -217,23 +220,30 @@ impl Model {
             | Update::Ready(_)
             | Update::ConnectFailed { .. } => {}
             Update::Servers(servers) => self.servers = servers,
-            Update::Folder { location, sets } => {
-                if let Some((wanted, folder)) = &self.browsing
-                    && *wanted == location
-                {
+            Update::Folder {
+                location,
+                folder,
+                folders,
+                sets,
+            } => {
+                if self.browsing.as_ref() == Some(&(location.clone(), folder.clone())) {
                     self.listing = Some(Listing {
                         location,
-                        folder: folder.clone(),
+                        folder,
+                        folders,
                         sets,
                     });
                     self.browsing = None;
+                    self.came_from = None;
                 }
             }
             Update::Question { id, question } => self.questions.push((id, question)),
             Update::Withdrawn(id) => self.questions.retain(|(held, _)| *held != id),
             Update::Problem { session, problem } => {
                 if session.is_none_or(|session| mine(&session)) {
-                    self.browsing = None;
+                    if self.browsing.take().is_some() && self.came_from.is_some() {
+                        self.listing = self.came_from.take();
+                    }
                     self.problem = Some(problem);
                 }
             }
@@ -288,6 +298,10 @@ impl Model {
                 });
             }
         }
+    }
+
+    pub fn label(&self, source: &Source) -> String {
+        label_among(&self.workspace.sources, source)
     }
 
     pub fn quiet(&mut self, project: ProjectId, location: Location, names: Vec<String>) {
@@ -434,11 +448,11 @@ impl Model {
             Change::MoveSource(id, to) => self
                 .workspace
                 .source(*id)
-                .map(|s| format!("{} was moved to {}.", s.name, self.name_of(*to))),
+                .map(|s| format!("{} was moved to {}.", set_label(&s.name), self.name_of(*to))),
             Change::RemoveSource(id) => self.workspace.source(*id).map(|s| {
                 format!(
                     "{} was removed from {}. Its files are untouched.",
-                    s.name,
+                    set_label(&s.name),
                     self.name_of(s.project)
                 )
             }),
@@ -450,7 +464,7 @@ impl Model {
                     .count();
                 let name = match location {
                     Location::ThisComputer => "This computer",
-                    Location::Server(name) => name,
+                    Location::Server(name) | Location::Cloud(name) => name,
                 };
                 Some(format!(
                     "{name} and its {} were removed from {}. The files are untouched.",
@@ -463,6 +477,7 @@ impl Model {
                 cx.notify();
                 return;
             }
+            Change::ForgetBucket(_) => None,
             _ => None,
         };
         self.undo = undo.map(SharedString::from);
@@ -489,9 +504,16 @@ impl Model {
     pub fn browse(&mut self, location: Location, folder: String, cx: &mut Context<Self>) {
         self.problem = None;
         self.listing = None;
+        self.came_from = None;
         self.browsing = Some((location.clone(), folder.clone()));
         self.send(Command::Browse { location, folder });
         cx.notify();
+    }
+
+    pub fn step(&mut self, location: Location, folder: String, cx: &mut Context<Self>) {
+        let held = self.listing.take().or_else(|| self.came_from.take());
+        self.browse(location, folder, cx);
+        self.came_from = held;
     }
 
     pub fn answer(&mut self, id: u64, answer: pulse_core::Answer, cx: &mut Context<Self>) {
@@ -501,5 +523,78 @@ impl Model {
             answer,
         });
         cx.notify();
+    }
+}
+
+fn label_among(sources: &[Source], source: &Source) -> String {
+    let name = set_label(&source.name);
+    let twins: Vec<&str> = sources
+        .iter()
+        .filter(|other| {
+            other.id != source.id
+                && other.project == source.project
+                && other.location == source.location
+                && other.name == source.name
+        })
+        .map(|other| other.folder.trim_end_matches('/'))
+        .collect();
+    let parts: Vec<&str> = source.folder.split('/').filter(|p| !p.is_empty()).collect();
+    if twins.is_empty() || parts.is_empty() {
+        return name.into();
+    }
+    let tail = (1..=parts.len())
+        .map(|taken| parts[parts.len() - taken..].join("/"))
+        .find(|tail| {
+            let below = format!("/{tail}");
+            !twins
+                .iter()
+                .any(|twin| *twin == tail || twin.ends_with(&below))
+        })
+        .unwrap_or_else(|| parts.join("/"));
+    format!("{tail}/{name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use pulse_core::{Load, SourceId};
+
+    use super::*;
+
+    #[test]
+    fn logs_that_share_a_name_are_told_apart_by_folder() {
+        let held = |id, folder: &str, name: &str| Source {
+            id: SourceId(id),
+            project: ProjectId(1),
+            location: Location::Server("web".into()),
+            folder: folder.into(),
+            name: name.into(),
+            format: None,
+            filters: Vec::new(),
+            load: Load::default(),
+            follow: true,
+            read_as: None,
+            connected: None,
+        };
+        let sources = [
+            held(1, "/srv/production/logs", "api.log"),
+            held(2, "/srv/staging/logs", "api.log"),
+            held(3, "/srv/staging/logs", "worker.log"),
+            held(4, "/var/log", "syslog"),
+            held(5, "/", "syslog"),
+        ];
+        let labels: Vec<_> = sources
+            .iter()
+            .map(|source| label_among(&sources, source))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "production/logs/api.log",
+                "staging/logs/api.log",
+                "worker.log",
+                "log/syslog",
+                "syslog",
+            ]
+        );
     }
 }
