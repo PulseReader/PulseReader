@@ -70,7 +70,7 @@ pub fn state(location: &Location, logs: &[Option<&Status>]) -> LinkState {
     }
 }
 
-pub fn describe(logs: &[Option<&Status>]) -> Option<String> {
+pub fn describe(location: &Location, logs: &[Option<&Status>]) -> Option<String> {
     let known = || logs.iter().flatten();
     if let Some(problem) = known().find_map(|status| match status {
         Status::Failed(problem) if is_connection(problem) => Some(problem),
@@ -84,7 +84,10 @@ pub fn describe(logs: &[Option<&Status>]) -> Option<String> {
     } else if any(|s| *s == Status::Disconnected) {
         "Disconnected"
     } else if any(|s| *s == Status::Following) {
-        "Streaming over SSH"
+        match location {
+            Location::Cloud(_) => "Watching for new lines",
+            _ => "Streaming over SSH",
+        }
     } else if any(|s| *s == Status::Loading) {
         "Connecting"
     } else if any(|s| *s == Status::Stopped) {
@@ -158,10 +161,15 @@ mod tests {
             assert_eq!(state(&server, &logs), LinkState::Disconnected);
         }
         assert_eq!(
-            describe(&[Some(&up), Some(&off)]).as_deref(),
+            describe(&server, &[Some(&up), Some(&off)]).as_deref(),
             Some("Disconnected")
         );
-        assert_eq!(describe(&[None]), None);
+        assert_eq!(describe(&server, &[None]), None);
+        let bucket = Location::Cloud("s3://logs".into());
+        assert_eq!(
+            describe(&bucket, &[Some(&up)]).as_deref(),
+            Some("Watching for new lines")
+        );
     }
 
     #[test]
@@ -171,9 +179,15 @@ mod tests {
         let (up, closed) = (Status::Following, failed(ProblemKind::NotAllowed));
         let logs = [Some(&up), Some(&closed)];
         assert_eq!(state(&server, &logs), LinkState::Connected);
-        assert_eq!(describe(&logs).as_deref(), Some("Streaming over SSH"));
+        assert_eq!(
+            describe(&server, &logs).as_deref(),
+            Some("Streaming over SSH")
+        );
         let refused = failed(ProblemKind::SignInRefused);
         assert_eq!(state(&server, &[Some(&refused)]), LinkState::Disconnected);
-        assert_eq!(describe(&[Some(&refused)]).as_deref(), Some("What"));
+        assert_eq!(
+            describe(&server, &[Some(&refused)]).as_deref(),
+            Some("What")
+        );
     }
 }

@@ -10,8 +10,8 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 use pulse_core::{
-    Change, Counts, FileId, Filter, LineId, Location, MIXED_FORMATS, Overview, Row, SourceId,
-    Status, UNMAPPED, about_message, phrase, unpacked_name,
+    Change, Counts, EVERY_FILE, FileId, Filter, LineId, Location, MIXED_FORMATS, Overview, Row,
+    SourceId, Status, UNMAPPED, about_message, phrase, unpacked_name,
 };
 use pulse_design::*;
 use pulse_engine::{Command, Goto, Update};
@@ -24,7 +24,7 @@ use crate::{
 };
 
 struct Trouble {
-    server: Option<String>,
+    server: Option<Location>,
     logs: Vec<SourceId>,
     title: String,
     detail: String,
@@ -55,6 +55,7 @@ pub struct Viewer {
     selection: Selection,
     hidden_files: HashSet<FileId>,
     hidden_levels: HashSet<String>,
+    only_unfit: bool,
     counts: Vec<(Level, usize)>,
     other: usize,
     shown: usize,
@@ -112,6 +113,14 @@ fn total_lines(overview: &Overview) -> usize {
         .flat_map(|source| &source.files)
         .map(|file| file.lines)
         .sum()
+}
+
+fn lane_label(name: &str, whole: bool) -> &str {
+    if whole {
+        name.rsplit_once('/').map_or(name, |(_, last)| last)
+    } else {
+        file_label(name)
+    }
 }
 
 impl Viewer {
@@ -251,6 +260,7 @@ impl Viewer {
             selection: Selection::everything(at - DAY),
             hidden_files: HashSet::new(),
             hidden_levels: HashSet::new(),
+            only_unfit: false,
             counts: Vec::new(),
             other: 0,
             shown: 0,
@@ -356,6 +366,7 @@ impl Viewer {
         self.fields.clear();
         self.hidden_files.clear();
         self.hidden_levels.clear();
+        self.only_unfit = false;
         self.counts.clear();
         self.other = 0;
         self.shown = 0;
@@ -410,6 +421,7 @@ impl Viewer {
                 match_case: false,
                 regex: false,
                 only_matches: false,
+                only_unfit: false,
                 range,
                 hidden_files: HashSet::new(),
                 hidden_levels: HashSet::new(),
@@ -420,6 +432,7 @@ impl Viewer {
             match_case: options.match_case,
             regex: options.regex,
             only_matches: options.only_matches,
+            only_unfit: self.only_unfit,
             range,
             hidden_files: self.hidden_files.clone(),
             hidden_levels: self.hidden_levels.clone(),
@@ -505,12 +518,11 @@ impl Viewer {
                         self.fields.insert(name.clone());
                     }
                 }
-                let source: SharedString = self
-                    .model
-                    .read(cx)
+                let held = self.model.read(cx);
+                let source: SharedString = held
                     .workspace
                     .source(line.id.source)
-                    .map(|source| source.name.clone().into())
+                    .map(|source| held.label(source).into())
                     .unwrap_or_default();
                 let file = self
                     .names
@@ -660,8 +672,9 @@ impl Viewer {
                     .find(|held| held.source == source.id)?;
                 let mut files: Vec<_> = held.files.iter().filter(|f| f.lines > 0).collect();
                 files.sort_by_key(|file| file.file.file);
+                let whole = source.name == EVERY_FILE;
                 Some(TimelineLane {
-                    name: source.name.clone().into(),
+                    name: model.label(source).into(),
                     files: files
                         .into_iter()
                         .map(|file| {
@@ -671,7 +684,7 @@ impl Viewer {
                                 .max(first);
                             let at = |ix: usize| (start + ix as Millis * bin).min(last + 1);
                             TimelineFile {
-                                label: file_label(&file.name).to_string().into(),
+                                label: lane_label(&file.name, whole).to_string().into(),
                                 start: at(first),
                                 end: at(after),
                                 bins: file.bins.get(first..after).map_or_else(Vec::new, |bins| {
@@ -792,6 +805,7 @@ impl Viewer {
         self.around = None;
         self.hidden_files.clear();
         self.hidden_levels.clear();
+        self.only_unfit = false;
         self.select_range(Selection::everything(0), cx);
         self.search.update(cx, |search, cx| search.set_text("", cx));
         self.refresh_timeline(cx);
@@ -811,7 +825,7 @@ impl Viewer {
                 .unwrap_or_else(|| "Plain text".into());
             let source = Source {
                 id: held.id.0.to_string().into(),
-                name: held.name.clone().into(),
+                name: model.label(held).into(),
                 format: format.into(),
                 files: files
                     .into_iter()
@@ -829,7 +843,7 @@ impl Viewer {
                     "This computer".into(),
                     short_path(std::path::Path::new(&held.folder)).into(),
                 ),
-                Location::Server(name) => {
+                Location::Server(name) | Location::Cloud(name) => {
                     let logs: Vec<_> = model
                         .shown()
                         .0
@@ -838,7 +852,8 @@ impl Viewer {
                         .map(|log| model.status.get(&log.id))
                         .collect();
                     down = link::state(&held.location, &logs).is_down();
-                    let status = link::describe(&logs).unwrap_or_else(|| "Connecting".into());
+                    let status = link::describe(&held.location, &logs)
+                        .unwrap_or_else(|| "Connecting".into());
                     (name.clone().into(), status.into())
                 }
             };
@@ -866,8 +881,8 @@ impl Viewer {
                 continue;
             };
             let server = match &log.location {
-                Location::Server(server) if link::is_down(status) => Some(server.clone()),
-                _ => None,
+                Location::ThisComputer => None,
+                remote => link::is_down(status).then(|| remote.clone()),
             };
             if let Some(held) = troubles
                 .iter_mut()
@@ -877,7 +892,10 @@ impl Viewer {
                 held.off &= *status == Status::Disconnected;
                 continue;
             }
-            let at = server.clone().unwrap_or_else(|| log.name.clone());
+            let at = match &server {
+                Some(Location::Server(name) | Location::Cloud(name)) => name.clone(),
+                _ => model.label(log),
+            };
             let (title, detail, retry) = match status {
                 Status::Disconnected => (
                     format!("Disconnected from {at}."),
@@ -911,10 +929,10 @@ impl Viewer {
             .map(|trouble| {
                 let key = trouble.logs[0].0 as usize;
                 let (again, stop) = (trouble.logs.clone(), trouble.logs);
-                let held = trouble.server.as_ref().is_some_and(|server| {
-                    let location = Location::Server(server.clone());
-                    self.model.read(cx).held.contains(&location)
-                });
+                let held = trouble
+                    .server
+                    .as_ref()
+                    .is_some_and(|location| self.model.read(cx).held.contains(location));
                 Banner::new(trouble.title)
                     .detail(trouble.detail)
                     .child(
@@ -949,30 +967,53 @@ impl Viewer {
     }
 
     fn misfits(&self, cx: &mut Context<Self>) -> Option<Footnote> {
-        let model = self.model.read(cx);
-        let (lines, format) = model
+        let told: Vec<_> = self
+            .model
+            .read(cx)
             .overview
             .sources
             .iter()
-            .find(|source| source.misfits > 0 && source.format.is_some())
-            .map(|source| (source.misfits, source.format.clone().unwrap_or_default()))?;
-        let format = match format.as_str() {
-            MIXED_FORMATS => "any known format".into(),
-            _ => format,
+            .filter(|source| source.misfits > 0)
+            .filter_map(|source| Some((source.misfits, source.format.clone()?)))
+            .collect();
+        let lines: usize = told.iter().map(|(lines, _)| lines).sum();
+        let filtered = self.only_unfit && self.around.is_none();
+        if lines == 0 && !filtered {
+            return None;
+        }
+        let same = told.windows(2).all(|pair| pair[0].1 == pair[1].1);
+        let format = match told.first() {
+            Some((_, format)) if same && format != MIXED_FORMATS => format.as_str(),
+            Some(_) if same => "any known format",
+            _ => "their format",
         };
-        let text = if lines == 1 {
+        let text = if filtered {
+            format!("Showing only the lines that don’t fit {format}.")
+        } else if lines == 1 {
             format!("1 line doesn’t fit {format}. It’s kept as plain text with the line above.")
         } else {
             format!(
                 "{lines} lines don’t fit {format}. They’re kept as plain text with the line above."
             )
         };
+        let show = match (filtered, lines) {
+            (true, _) => "Show all lines",
+            (false, 1) => "Show this line",
+            (false, _) => "Show these lines",
+        };
         Some(
-            Footnote::new(text).child(
-                Button::new("format", "Change format")
-                    .link()
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Go(Screen::Settings)))),
-            ),
+            Footnote::new(text)
+                .child(
+                    Button::new("unfit", show).on_click(cx.listener(move |this, _, _, cx| {
+                        this.only_unfit = !filtered;
+                        this.filters_changed(cx);
+                    })),
+                )
+                .child(
+                    Button::new("format", "Change format")
+                        .link()
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Go(Screen::Settings)))),
+                ),
         )
     }
 
@@ -1018,12 +1059,12 @@ impl Viewer {
         let message = if model.session.is_none() {
             Message::new(
                 "Open a log to start",
-                "Pick a source, or add files from this computer or a server.",
+                "Pick a source, or add files from this computer, a server or cloud storage.",
             )
         } else if model.shown().0.is_empty() {
             Message::new(
                 "Nothing to show yet",
-                "This project has no logs. Add files from this computer or a server.",
+                "This project has no logs. Add files from this computer, a server or cloud storage.",
             )
         } else if total_lines(&model.overview) == 0 {
             Message::new(
@@ -1100,10 +1141,10 @@ impl Render for Viewer {
             [only] => {
                 let place = match &only.location {
                     Location::ThisComputer => "This computer",
-                    Location::Server(name) => name,
+                    Location::Server(name) | Location::Cloud(name) => name,
                 };
                 (
-                    SharedString::from(only.name.clone()),
+                    SharedString::from(model.label(only)),
                     format!("{place}, in {project}"),
                 )
             }
