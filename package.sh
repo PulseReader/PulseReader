@@ -1,10 +1,14 @@
 set -eu
 
 cd "$(dirname "$0")"
-if [ "$(uname -s)" != Darwin ]; then
-  echo "The PulseReader installer is built on a Mac." >&2
+case "$(uname -s)" in
+Darwin) ;;
+Linux) exec sh scripts/package-linux.sh ;;
+*)
+  echo "PulseReader is packaged on macOS and Linux." >&2
   exit 1
-fi
+  ;;
+esac
 if [ -n "${NOTARY_PROFILE:-}" ] && [ -z "${SIGN_IDENTITY:-}" ]; then
   echo "NOTARY_PROFILE needs SIGN_IDENTITY as well." >&2
   exit 1

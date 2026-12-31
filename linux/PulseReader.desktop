@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PulseReader
+GenericName=Log viewer
+Comment=Read, search and follow log files
+Exec=pulsereader
+Icon=PulseReader
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=PulseReader

@@ -218,7 +218,18 @@ fn with_root(cx: &mut App, run: impl FnOnce(&mut Root, &mut Window, &mut Context
     });
 }
 
+#[cfg(target_os = "linux")]
+fn keep_the_title_bar() {
+    let gnome = env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.contains("GNOME"));
+    let x11 = env::var_os("DISPLAY").is_some_and(|display| !display.is_empty());
+    if gnome && x11 {
+        unsafe { env::remove_var("WAYLAND_DISPLAY") };
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    keep_the_title_bar();
     let application = gpui_platform::application();
     application.on_reopen(|cx| {
         if cx.windows().is_empty() {
